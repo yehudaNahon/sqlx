@@ -523,7 +523,7 @@ impl ConnectionInner {
     /// Stop the query `id` and wait for its end.
     ///
     /// This uses a new HTTP connection. Returns that connection if it is available for a new query.
-    pub(crate) async fn kill(&self, id: &str) -> Result<Option<HttpStream>, Error> {
+    async fn kill(&self, id: &str) -> Result<Option<HttpStream>, Error> {
         let mut other = ConnectionInner::new(self.options.clone());
         other.server = self.server;
         let statement = format!("KILL QUERY WHERE query_id = '{id}' SYNC");
@@ -608,24 +608,29 @@ impl Server {
         // The first query finds out if the user can change settings.
         let can_set = !self.is_locked && self.version != (0, 0);
         [
-            (!self.marks_exceptions(), "wait_end_of_query"),
-            (can_set, "cancel_http_readonly_queries_on_client_close"),
+            (!self.marks_exceptions(), "wait_end_of_query", "1"),
+            (can_set, "cancel_http_readonly_queries_on_client_close", "1"),
+            // The server must not hide an exception in the data of a JSON format.
+            (can_set, "http_write_exception_in_output_format", "0"),
             (
                 can_set && !self.parses_floats_exactly(),
                 "precise_float_parsing",
+                "1",
             ),
             (
                 self.sends_json_as_text(),
                 "output_format_binary_write_json_as_string",
+                "1",
             ),
             (
                 self.sends_json_as_text(),
                 "input_format_binary_read_json_as_string",
+                "1",
             ),
         ]
         .into_iter()
-        .filter(|(is_necessary, _)| *is_necessary)
-        .map(|(_, name)| (name, "1"))
+        .filter(|(is_necessary, ..)| *is_necessary)
+        .map(|(_, name, value)| (name, value))
     }
 }
 

@@ -1,3 +1,4 @@
+use std::future;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
@@ -29,7 +30,6 @@ const LOCK_QUERY: &str = "SELECT sleepEachRow(0.1) FROM system.numbers \
 /// ClickHouse does not have locks, but a query ID can be in use only one time. A query that does
 /// not end holds the lock. It ends when this connection closes.
 pub(crate) struct MigrationLock {
-    query_id: String,
     _connection: ClickHouseConnection,
 }
 
@@ -167,7 +167,9 @@ ORDER BY version
             let mut connection = self.inner.options.connect().await?;
 
             loop {
-                let query = Query::new(LOCK_QUERY, StatementKind::Select).id(query_id.clone());
+                let query = Query::new(LOCK_QUERY, StatementKind::Select)
+                    .id(query_id.clone())
+                    .setting("wait_end_of_query", 0);
                 match connection.inner.execute(query).await {
                     Ok(_) => break,
                     Err(error) if is_running(&error) => rt::sleep(LOCK_RETRY_INTERVAL).await,
@@ -175,7 +177,6 @@ ORDER BY version
                 }
             }
             self.inner.migration_lock = Some(MigrationLock {
-                query_id,
                 _connection: connection,
             });
             Ok(())
@@ -183,12 +184,8 @@ ORDER BY version
     }
 
     fn unlock(&mut self) -> BoxFuture<'_, Result<(), MigrateError>> {
-        Box::pin(async move {
-            if let Some(lock) = self.inner.migration_lock.take() {
-                self.inner.kill(&lock.query_id).await?;
-            }
-            Ok(())
-        })
+        self.inner.migration_lock = None;
+        Box::pin(future::ready(Ok(())))
     }
 
     fn apply<'e>(

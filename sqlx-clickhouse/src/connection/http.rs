@@ -45,7 +45,7 @@ enum Exchange {
 /// One HTTP connection. Its methods also drive the I/O.
 ///
 /// All methods are cancel-safe: the state of the exchange stays in this struct.
-pub(crate) struct HttpStream {
+pub(super) struct HttpStream {
     sender: SendRequest<Body>,
     /// `None` after the connection is closed.
     driver: Option<Connection<SocketIo, Body>>,

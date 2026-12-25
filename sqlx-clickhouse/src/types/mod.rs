@@ -23,6 +23,10 @@
 //! `LowCardinality(T)`, `SimpleAggregateFunction(f, T)` and `Nullable(T)` work as `T`. A value of a
 //! `Variant` or `Dynamic` column works as its actual type.
 //!
+//! Servers older than 26.3 can store an incorrect type in a `Dynamic` or `Variant` column if one
+//! `INSERT … VALUES` statement has parameters of different types for that column. Use
+//! [`bulk_insert()`] for such rows.
+//!
 //! A `FixedString` keeps the zero bytes at its end. An `AggregateFunction` state is not readable;
 //! use `finalizeAggregation()` in the query.
 //!
@@ -96,12 +100,16 @@
 //! struct Item { name: String, price: f64 } // Tuple(name String, price Float64)
 //! ```
 //!
+//! Use `#[sqlx(rename = "…")]` on a field, or `#[sqlx(rename_all = "…")]` on the struct, if the names
+//! of the tuple elements are different.
+//!
 //! # [Enumerations](https://clickhouse.com/docs/sql-reference/data-types/enum)
 //!
 //! `#[derive(sqlx::Type)]` on an enum makes a type for an `Enum8`, an `Enum16` or a `String` column
 //! that contains the names of the variants. With `#[repr(i8)]` or another integer, the type is for
 //! an integer column.
 //!
+//! [`bulk_insert()`]: crate::ClickHouseConnection::bulk_insert
 //! [`HashMap<K, V>`]: std::collections::HashMap
 //! [`BTreeMap<K, V>`]: std::collections::BTreeMap
 //! [`Ipv4Addr`]: std::net::Ipv4Addr

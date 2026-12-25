@@ -1,4 +1,6 @@
 use futures_util::TryStreamExt;
+use serde::Deserialize;
+use sqlx_core::query_scalar::query_scalar;
 use sqlx_core::sql_str::{AssertSqlSafe, SqlStr};
 
 use super::request::Query;
@@ -68,6 +70,9 @@ impl ClickHouseConnection {
 
     /// Get the columns of a table or of a query in parentheses.
     pub(crate) async fn describe_table(&mut self, table: &str) -> Result<Vec<TableColumn>, Error> {
+        if self.inner.transaction.is_open() {
+            return self.explain_table(table).await;
+        }
         let sql = format!("DESCRIBE TABLE {table}");
         (&mut *self)
             .fetch(AssertSqlSafe(sql))
@@ -81,6 +86,46 @@ impl ClickHouseConnection {
             .try_collect()
             .await
     }
+
+    /// The same as `describe_table()`, but for a transaction, where `DESCRIBE` is not possible.
+    async fn explain_table(&mut self, table: &str) -> Result<Vec<TableColumn>, Error> {
+        let sql = format!("EXPLAIN PLAN json = 1, header = 1 SELECT * FROM {table}");
+        let lines: Vec<String> = query_scalar(AssertSqlSafe(sql)).fetch_all(self).await?;
+        let [explain]: [Explain; 1] = serde_json::from_str(&lines.join("\n"))
+            .map_err(|error| err_protocol!("cannot read the query plan: {error}"))?;
+        explain
+            .plan
+            .header
+            .into_iter()
+            .map(|column| {
+                Ok(TableColumn {
+                    name: column.name,
+                    ty: column.ty.parse()?,
+                    default_kind: String::new(),
+                })
+            })
+            .collect()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Explain {
+    plan: Plan,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Plan {
+    header: Vec<PlanColumn>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct PlanColumn {
+    name: String,
+    #[serde(rename = "Type")]
+    ty: String,
 }
 
 pub(crate) struct TableColumn {
