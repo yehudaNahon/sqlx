@@ -74,10 +74,10 @@ SQLx is an async, pure Rust<sub>†</sub> SQL crate featuring compile-time check
 
 -   **Compile-time checked queries** (if you want). See [SQLx is not an ORM](#sqlx-is-not-an-orm).
 
--   **Database Agnostic**. Support for [PostgreSQL], [MySQL], [MariaDB], [SQLite].
+-   **Database Agnostic**. Support for [PostgreSQL], [MySQL], [MariaDB], [SQLite], [ClickHouse].
     -   [MSSQL] was supported prior to version 0.7, but has been removed pending a full rewrite of the driver as part of our [SQLx Pro initiative].
 
--   **Pure Rust**. The Postgres and MySQL/MariaDB drivers are written in pure Rust using **zero** unsafe<sub>††</sub> code.
+-   **Pure Rust**. The Postgres, MySQL/MariaDB and ClickHouse drivers are written in pure Rust using **zero** unsafe<sub>††</sub> code.
 
 -   **Runtime Agnostic**. Works on different runtimes ([`async-std`] / [`tokio`] / [`actix`]) and TLS backends ([`native-tls`], [`rustls`]).
 
@@ -95,6 +95,7 @@ The SQLite driver directly invokes the SQLite3 API via `libsqlite3-sys`, which r
 [sqlite]: https://sqlite.org/
 [mysql]: https://www.mysql.com/
 [mariadb]: https://www.mariadb.org/
+[clickhouse]: https://clickhouse.com/
 [mssql]: https://www.microsoft.com/en-us/sql-server
 [SQLx Pro initiative]: https://github.com/launchbadge/sqlx/discussions/1616
 
@@ -112,9 +113,11 @@ The SQLite driver directly invokes the SQLite3 API via `libsqlite3-sys`, which r
 -   Simple (unprepared) query execution including fetching results into the same `Row` types used by
     the high-level API. Supports batch execution and returns results from all statements.
 
--   Transport Layer Security (TLS) where supported ([MySQL], [MariaDB] and [PostgreSQL]).
+-   Transport Layer Security (TLS) where supported ([MySQL], [MariaDB], [PostgreSQL] and [ClickHouse]).
 
 -   Asynchronous notifications using `LISTEN` and `NOTIFY` for [PostgreSQL].
+
+-   Bulk inserts using `COPY` for [PostgreSQL] and `RowBinary` for [ClickHouse].
 
 -   Nested transactions with support for save points.
 
@@ -272,7 +275,7 @@ The `tls-native-tls` feature uses the platform's native CA certificates by defau
 **Temporary features** have been added that will be deleted in 0.10 once their existing counterparts are changed:
 
 -  `tls-rustls-base`: enable the [`rustls`] TLS backend _without_ configuring a crypto provider or TLS roots. 
-    * Requires an explicit crypto provider to be passed with `{MySql,Pg}ConnectOptions::rustls_crypto_provider()`
+    * Requires an explicit crypto provider to be passed with `{MySql,Pg,ClickHouse}ConnectOptions::rustls_crypto_provider()`
       or a fully built `rustls::ClientConfig` with `::rustls_config()`.
     * The process-global provider is explicitly ignored because the entire API will be deleted in RusTLS 0.24.
     * Will be folded into `tls-rustls` in 0.10.
@@ -312,6 +315,8 @@ The `tls-native-tls` feature uses the platform's native CA certificates by defau
 -   `mysql`: Add support for the MySQL/MariaDB database server.
     *   Note: RSA auth without TLS requires `mysql-rsa` (not enabled by `mysql`).
 -   `mysql-rsa`: Enable RSA password encryption for `caching_sha2_password`/`sha256_password` when TLS is off.
+
+-   `clickhouse`: Add support for the [ClickHouse](https://clickhouse.com/) database server, through its HTTP interface.
 
 -   `sqlite`: Add support for the self-contained [SQLite](https://sqlite.org/) database engine with SQLite bundled and statically-linked.
 
@@ -402,12 +407,13 @@ async fn main() -> Result<(), sqlx::Error> {
     // Create a connection pool
     //  for MySQL/MariaDB, use MySqlPoolOptions::new()
     //  for SQLite, use SqlitePoolOptions::new()
+    //  for ClickHouse, use ClickHousePoolOptions::new()
     //  etc.
     let pool = PgPoolOptions::new()
         .max_connections(5)
         .connect("postgres://postgres:password@localhost/test").await?;
 
-    // Make a simple query to return the given parameter (use a question mark `?` instead of `$1` for MySQL/MariaDB)
+    // Make a simple query to return the given parameter (use a question mark `?` instead of `$1` for MySQL/MariaDB/ClickHouse)
     let row: (i64,) = sqlx::query_as("SELECT $1")
         .bind(150_i64)
         .fetch_one(&pool).await?;

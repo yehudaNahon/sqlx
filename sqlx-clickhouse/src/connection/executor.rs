@@ -139,7 +139,9 @@ impl<'c> Executor<'c> for &'c mut ClickHouseConnection {
     {
         Box::pin(async move {
             let statement = self.analyze(sql, &[]).await?;
-            let columns = statement.columns.columns.to_vec();
+            let mut columns = statement.columns.columns.to_vec();
+            self.resolve_origins(statement.sql.as_str(), &mut columns)
+                .await?;
             Ok(crate::describe::Describe {
                 nullable: columns
                     .iter()

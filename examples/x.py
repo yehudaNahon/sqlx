@@ -91,6 +91,14 @@ def project(name, database=None, driver=None):
     run("cargo check", cwd=cwd, env=env)
 
 
+# ClickHouse
+for example_path in sorted(glob.iglob("clickhouse/*")):
+    if not path.isdir(example_path):
+        continue
+
+    example = path.relpath(example_path, start="clickhouse")
+    project(example_path, driver="clickhouse_latest", database=f"example-{example}")
+
 # MySQL
 for example_path in sorted(glob.iglob("mysql/*")):
     if not path.isdir(example_path):

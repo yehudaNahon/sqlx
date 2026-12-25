@@ -117,6 +117,12 @@ jobs:
           -p sqlx-sqlite
           --all-features      
 
+      - name: Test sqlx-clickhouse
+        run: >
+          cargo test
+          -p sqlx-clickhouse
+          --all-features
+
       - name: Test sqlx-macros-core
         run: >
           cargo test
@@ -889,3 +895,86 @@ jobs:
         env:
           DATABASE_URL: mysql://root@[::ffff:127.0.0.1]:3306/sqlx?sslmode=verify_identity&ssl-ca=.%2Ftests%2Fcerts%2Fca.crt&ssl-key=.%2Ftests%2Fcerts%2Fkeys%2Fclient.key&ssl-cert=.%2Ftests%2Fcerts%2Fclient.crt
           RUSTFLAGS: --cfg mariadb="${{ matrix.mariadb }}"
+
+  clickhouse:
+    name: ClickHouse
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        clickhouse: [ latest, 25_8 ]
+        runtime: [ async-global-executor, smol, tokio ]
+        tls: [ native-tls, rustls-aws-lc-rs, rustls-ring, none ]
+    needs: check
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Rust
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo build --features clickhouse,_unstable-all-types,runtime-${{ matrix.runtime }},tls-${{ matrix.tls }}
+
+      # Generate TLS certificates
+      - run: ./gen-certs.sh
+        working-directory: tests/certs
+
+      - run: docker compose -f tests/docker-compose.yml run -d -p 8123:8123 -p 8443:8443 --name clickhouse_${{ matrix.clickhouse }} clickhouse_${{ matrix.clickhouse }}
+      - name: Wait for ClickHouse
+        run: curl --silent --fail --retry 60 --retry-delay 1 --retry-all-errors http://localhost:8123/ping
+
+      # Create data dir for offline mode
+      - run: mkdir .sqlx
+
+      - run: >
+          cargo test
+          --no-default-features
+          --features any,clickhouse,macros,migrate,_unstable-all-types,runtime-${{ matrix.runtime }},tls-${{ matrix.tls }}
+        env:
+          DATABASE_URL: clickhouse://default:password@localhost:8123/sqlx
+          SQLX_OFFLINE_DIR: .sqlx
+
+      # Run the `test-attr` test again to cover cleanup.
+      - run: >
+          cargo test
+          --test clickhouse-test-attr
+          --no-default-features
+          --features any,clickhouse,macros,migrate,_unstable-all-types,runtime-${{ matrix.runtime }},tls-${{ matrix.tls }}
+        env:
+          DATABASE_URL: clickhouse://default:password@localhost:8123/sqlx
+          SQLX_OFFLINE_DIR: .sqlx
+
+      - if: ${{ matrix.tls != 'none' }}
+        run: >
+          cargo test
+          --no-default-features
+          --features any,clickhouse,macros,migrate,_unstable-all-types,runtime-${{ matrix.runtime }},tls-${{ matrix.tls }}
+        env:
+          DATABASE_URL: clickhouse://default:password@localhost:8443/sqlx?ssl-mode=verify_ca&ssl-ca=.%2Ftests%2Fcerts%2Fca.crt
+          SQLX_OFFLINE_DIR: .sqlx
+
+      # Remove test artifacts
+      - run: cargo clean -p sqlx
+
+      # Build the macros-test in offline mode (omit DATABASE_URL)
+      - run: >
+          cargo build
+          --no-default-features
+          --test clickhouse-macros
+          --features any,clickhouse,macros,migrate,_unstable-all-types,runtime-${{ matrix.runtime }},tls-${{ matrix.tls }}
+        env:
+          SQLX_OFFLINE: true
+          SQLX_OFFLINE_DIR: .sqlx
+          RUSTFLAGS: -D warnings
+
+      # Test macros in offline mode (still needs DATABASE_URL to run)
+      - run: >
+          cargo test
+          --no-default-features
+          --test clickhouse-macros
+          --features any,clickhouse,macros,migrate,_unstable-all-types,runtime-${{ matrix.runtime }},tls-${{ matrix.tls }}
+        env:
+          DATABASE_URL: clickhouse://default:password@localhost:8123/sqlx
+          SQLX_OFFLINE: true
+          SQLX_OFFLINE_DIR: .sqlx

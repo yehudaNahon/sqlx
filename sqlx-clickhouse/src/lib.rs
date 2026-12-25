@@ -23,6 +23,9 @@
 //! A native parameter that occurs more than one time takes one argument. Write `??` for the
 //! ternary operator of ClickHouse in a query that you run with [`query()`][crate::query::query].
 //!
+//! The arguments are server-side parameters. ClickHouse limits their number and size, so the driver
+//! writes more than 900 arguments, or a very long argument, into the query as escaped literals.
+//!
 //! ### Inserts
 //! To insert many rows, use [`ClickHouseConnection::bulk_insert()`]. ClickHouse creates a data part
 //! for each `INSERT` statement, so many small statements make a table slow.

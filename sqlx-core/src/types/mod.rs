@@ -6,6 +6,7 @@
 //!  * [PostgreSQL](crate::postgres::types)
 //!  * [MySQL](crate::mysql::types)
 //!  * [SQLite](crate::sqlite::types)
+//!  * [ClickHouse](crate::clickhouse::types)
 //!  * [MSSQL](crate::mssql::types)
 //!
 //! Any external types that have had [`Type`] implemented for, are re-exported in this module

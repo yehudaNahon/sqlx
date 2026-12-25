@@ -292,6 +292,86 @@ jobs:
             exit 1
           fi
 
+  test-clickhouse:
+    name: Functional Test (ClickHouse)
+    runs-on: ubuntu-latest
+    # Deliberately not using `tests/docker-compose.yml` because that sets up the database automatically.
+    services:
+      clickhouse:
+        image: clickhouse/clickhouse-server:latest
+        ports:
+          - 8123:8123
+        env:
+          CLICKHOUSE_PASSWORD: password
+    env:
+      BASE_URL: clickhouse://default:password@localhost
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Rust
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install SQLx-CLI
+        run:
+          cargo install --locked --debug --path sqlx-cli
+
+      - name: Basic Test
+        env:
+          DATABASE_URL: ${{ env.BASE_URL }}/test1
+        run: |
+          sqlx db setup --source=tests/clickhouse/migrations
+          
+          sqlx mig info --source=tests/clickhouse/migrations
+          
+          sqlx db drop -y
+
+      - name: Test .env
+        run: |
+          echo "DATABASE_URL=${{ env.BASE_URL }}/test2" > .env
+          
+          sqlx db setup --source=tests/clickhouse/migrations
+          
+          sqlx mig info --source=tests/clickhouse/migrations
+          
+          sqlx db drop -y
+
+      - name: Test --no-dotenv
+        run: |
+          # Allow subcommands to fail
+          set +e
+          
+          echo "DATABASE_URL=${{ env.BASE_URL }}/test3" > .env
+          
+          ERROR=$(sqlx db setup --no-dotenv --source=tests/clickhouse/migrations)
+          
+          if [[ "$ERROR" == *"--database-url"* ]]; then
+            exit 0
+          else
+            echo "Unexpected error from sqlx-cli: $ERROR"
+            exit 1
+          fi
+
+      - name: Test Reversible Migrations
+        env:
+          DATABASE_URL: ${{ env.BASE_URL }}/test4
+        run: |
+          sqlx db setup --source=tests/clickhouse/migrations_reversible
+          
+          INFO_BEFORE=$(sqlx mig info --source=tests/clickhouse/migrations_reversible)
+          
+          sqlx mig revert --target-version=0 --source=tests/clickhouse/migrations_reversible
+          
+          INFO_AFTER=$(sqlx mig info --source=tests/clickhouse/migrations_reversible)
+          
+          if [[ "$INFO_BEFORE" == "$INFO_AFTER" ]]; then
+            echo "Error: migration info is identical before and after migrating: $INFO_BEFORE"
+            exit 1
+          fi
+
   build:
     name: Build
     runs-on: ${{ matrix.os }}

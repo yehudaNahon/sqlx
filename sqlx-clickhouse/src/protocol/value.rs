@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cmp;
 use std::io::Write;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -13,6 +14,10 @@ const NANOS_PER_SECOND: i128 = 1_000_000_000;
 const SECONDS_PER_DAY: i64 = 86_400;
 
 /// A value to send to the server, independent of the type that the server expects.
+#[cfg_attr(
+    not(all(feature = "uuid", any(feature = "chrono", feature = "time"))),
+    allow(dead_code)
+)]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Value {
     Null,
@@ -190,7 +195,7 @@ impl Value {
             Self::Float64(value) => quoted_if_string(format_float(*value).as_bytes(), out),
             Self::Decimal(value) => quoted_if_string(value.text().to_string().as_bytes(), out),
             Self::Bytes(value) => match kind {
-                TypeKind::Array(_) => write_list(out, "[]", value, |out, b| write_display(out, b)),
+                TypeKind::Array(_) => write_list(out, "[]", value, write_display),
                 _ => quoted(value, out),
             },
             Self::Uuid(value) => quoted(format_uuid(*value).as_bytes(), out),
@@ -440,7 +445,10 @@ pub(crate) fn refine(ty: &ClickHouseTypeInfo, values: &[&Value]) -> ClickHouseTy
                 _ => None,
             });
             let (whole, scale) = decimals.fold((0, 0), |(whole, scale), value| {
-                (value.whole_digits().max(whole), value.scale.max(scale))
+                (
+                    cmp::max(whole, value.whole_digits()),
+                    cmp::max(scale, value.scale),
+                )
             });
             decimal_type(whole, scale)
         }
@@ -761,7 +769,7 @@ pub(crate) fn format_date(days: i64) -> String {
 }
 
 fn format_fraction(nanos: i128, precision: u32) -> String {
-    let digits = usize::try_from(precision.min(9)).unwrap_or_default();
+    let digits = usize::try_from(cmp::min(precision, 9)).unwrap_or_default();
     if digits == 0 {
         return String::new();
     }

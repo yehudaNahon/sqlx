@@ -13,6 +13,7 @@ As a rule, however, we only officially support the range of versions for each da
 * MariaDB has a similar list here (though it doesn't show the dates at which old versions were EOL'd): https://mariadb.com/kb/en/mariadb-server-release-dates/
 * MySQL's equivalent page is more concerned with what platforms are supported by the newest and oldest maintained versions: https://www.mysql.com/support/supportedplatforms/database.html
     * However, its Wikipedia page helpfully tracks its versions and their announced EOL dates: https://en.wikipedia.org/wiki/MySQL#Release_history
+* ClickHouse lists the supported versions in its security policy: https://github.com/ClickHouse/ClickHouse/blob/master/SECURITY.md
 * SQLite is easy as only SQLite 3 is supported and the current version depends on the version of the `libsqlite3-sys` crate being used.
 
 For each database and where applicable, we test against the latest and oldest versions that we intend to support. You can see the current versions being tested against by looking at our CI config: https://github.com/launchbadge/sqlx/blob/main/.github/workflows/sqlx.yml#L168
@@ -199,7 +200,7 @@ These solve both problems (injection and re-parsing) by **completely separating*
 Instead of formatting data into the query, you use a (database-specific) token to signify a value that will be passed separately:
 
 ```SQL
--- MySQL
+-- MySQL and ClickHouse
 INSERT INTO Students (name) VALUES(?);
 -- Postgres and SQLite
 INSERT INTO Students (name) VALUES($1);
@@ -243,6 +244,9 @@ The `sqlx::query*()` family of functions, as well as the `sqlx::query*!()` macro
 
 SQLx will **never** substitute query parameters for values on the client-side, it will always let the database server handle that. We have concepts for making certain usage patterns easier, 
 like expanding a dynamic list of parameters (e.g. `?, ?, ?, ?, ...`) since MySQL and SQLite don't really support arrays, but will never simply format data into a query implicitly.
+
+The exception is ClickHouse, which limits the number and the size of the parameters of a query. The driver sends the arguments of a query as parameters while they are in these limits.
+If not, it writes them into the query as escaped literals that ClickHouse casts to the type of the argument.
 
 Our pervasive use of prepared statements can cause some problems with third-party database implementations, e.g. projects like CockroachDB or PGBouncer that support the Postgres protocol but have their own semantics.
 In this case, you might try setting [`.persistent(false)`](https://docs.rs/sqlx/latest/sqlx/query/struct.Query.html#method.persistent) before executing a query, which will cause the connection not to retain
@@ -439,6 +443,8 @@ the side of producing false-positives (marking a column nullable when it's `NOT 
 
 If you do encounter false-positives please feel free to open an issue; make sure to include your query, any relevant
 schema as well as the output of `EXPLAIN (VERBOSE, FORMAT JSON) <your query>` which will make this easier to debug.
+
+In ClickHouse, `Nullable` is a part of the type of a result column, so the driver gets this information with the types.
 
 The SQLite driver will pull the bytecode of the prepared statement and step through it to find any instructions
 that produce a null value for any column in the output.

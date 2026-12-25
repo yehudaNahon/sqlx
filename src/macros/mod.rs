@@ -37,6 +37,7 @@
 ///       a column should be decoded as `bool`. It will be inferred to be `i8` instead.
 ///       See the link above for details.
 /// * SQLite: [crate::sqlite::types]
+/// * ClickHouse: [crate::clickhouse::types]
 ///
 /// **The method you want to call on the result depends on how many rows you're expecting.**
 ///
@@ -128,6 +129,8 @@
 ///
 /// * Postgres: `$N` where `N` is the 1-based positional argument index
 /// * MySQL/SQLite: `?` which matches arguments in order that it appears in the query
+/// * ClickHouse: `?` as for MySQL, or `{name:Type}`. The macros can check the type of an argument
+///   only for `{name:Type}`, which is also necessary if the type of an output column depends on it.
 ///
 /// ## Nullability: Bind Parameters
 /// **The nullability of bind parameters is _not_ verified at compile time.** Unlike output
@@ -188,6 +191,10 @@
 /// on columns that come from tables. However, for SQLite we also can step through the output
 /// of `EXPLAIN` to identify columns that may or may not be `NULL`.
 ///
+/// For ClickHouse, `Option<T>` is used if the type of the output column is `Nullable`, which the
+/// server also determines for expressions. By default, a `LEFT JOIN` gives default values instead
+/// of `NULL`; see [the setting `join_use_nulls`](https://clickhouse.com/docs/operations/settings/settings#join_use_nulls).
+///
 /// To override the nullability of an output column, [see below](#type-overrides-output-columns).
 ///
 /// ## Type Overrides: Bind Parameters (Postgres only)
@@ -212,7 +219,7 @@
 /// for arbitrary text in column names:
 ///
 /// ##### Force Not-Null
-/// Selecting a column `foo as "foo!"` (Postgres / SQLite) or `` foo as `foo!` `` (MySQL) overrides
+/// Selecting a column `foo as "foo!"` (Postgres / SQLite / ClickHouse) or `` foo as `foo!` `` (MySQL) overrides
 /// inferred nullability and forces the column to be treated as `NOT NULL`; this is useful e.g. for
 /// selecting expressions in Postgres where we cannot infer nullability:
 ///
@@ -232,7 +239,7 @@
 /// ```
 ///
 /// ##### Force Nullable
-/// Selecting a column `foo as "foo?"` (Postgres / SQLite) or `` foo as `foo?` `` (MySQL) overrides
+/// Selecting a column `foo as "foo?"` (Postgres / SQLite / ClickHouse) or `` foo as `foo?` `` (MySQL) overrides
 /// inferred nullability and forces the column to be treated as nullable; this is provided mainly
 /// for symmetry with `!`.
 ///
@@ -291,7 +298,7 @@
 /// and the definitions of any relevant tables (or sufficiently anonymized equivalents).
 ///
 /// ##### Force a Different/Custom Type
-/// Selecting a column `foo as "foo: T"` (Postgres / SQLite) or `` foo as `foo: T` `` (MySQL)
+/// Selecting a column `foo as "foo: T"` (Postgres / SQLite / ClickHouse) or `` foo as `foo: T` `` (MySQL)
 /// overrides the inferred type which is useful when selecting user-defined [custom types][crate::Type#compile-time-verification]
 /// (dynamic type checking is still done so if the types are incompatible this will be an error
 /// at runtime instead of compile-time). Note that this syntax alone doesn't override inferred nullability,
@@ -476,6 +483,7 @@ macro_rules! query_file_unchecked (
 ///           a column should be decoded as `bool`. It will be inferred to be `i8` instead.
 ///           See the link above for details.
 ///     * SQLite: [crate::sqlite::types]
+///     * ClickHouse: [crate::clickhouse::types]
 /// * If a column may be `NULL`, the corresponding field's type must be wrapped in `Option<_>`.
 /// * Neither the query nor the struct may have unused fields.
 ///
@@ -532,7 +540,7 @@ macro_rules! query_file_unchecked (
 /// [`query_as!()`][`crate::query_as!`] supports an
 /// additional override option:
 ///
-/// If you select a column `foo as "foo: _"` (Postgres/SQLite) or `` foo as `foo: _` `` (MySQL)
+/// If you select a column `foo as "foo: _"` (Postgres/SQLite/ClickHouse) or `` foo as `foo: _` `` (MySQL)
 /// it causes that column to be inferred based on the type of the corresponding field in the given
 /// record struct. Runtime type-checking is still done so an error will be emitted if the types
 /// are not compatible.

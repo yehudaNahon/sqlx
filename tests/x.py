@@ -39,6 +39,7 @@ TLS_VARIANTS = [
 POSTGRES_VERSIONS = ["17", "16", "15", "14", "13"]
 MYSQL_VERSIONS = ["8", "5_7"]
 MARIADB_VERSIONS = ["verylatest", "11_8", "11_4", "10_11", "10_6"]
+CLICKHOUSE_VERSIONS = ["latest", "26_8", "26_3", "25_8"]
 
 
 def maybe_fetch_sqlite_extension():
@@ -72,7 +73,7 @@ def maybe_fetch_sqlite_extension():
 
 
 def required_feature_for_test(test_name):
-    for feature in ["postgres", "mysql", "sqlite", "any"]:
+    for feature in ["postgres", "mysql", "sqlite", "clickhouse", "any"]:
         if test_name.startswith(feature):
             return feature
     return None
@@ -96,7 +97,7 @@ def core_tls_features(tls):
     return [f"_tls-{tls}"]
 
 
-def run(command, comment=None, env=None, service=None, tag=None, args=None, database_url_args=None):
+def run(command, comment=None, env=None, service=None, tag=None, args=None, database_url_args=None, port=None):
     if argv.list_targets:
         if tag:
             if tag not in _list_targets_seen:
@@ -130,7 +131,7 @@ def run(command, comment=None, env=None, service=None, tag=None, args=None, data
 
 
     if service is not None:
-        database_url = start_database(service, database="sqlite/sqlite.db" if service == "sqlite" else "sqlx", cwd=dir_tests)
+        database_url = start_database(service, database="sqlite/sqlite.db" if service == "sqlite" else "sqlx", cwd=dir_tests, port=port)
 
         if database_url_args:
             database_url += "?" + database_url_args
@@ -235,6 +236,13 @@ run(
     "cargo test -p sqlx-mysql --no-default-features --features rsa --lib",
     comment="unit test sqlx-mysql rsa",
     tag="unit_mysql_rsa",
+)
+
+run(
+    "cargo test -p sqlx-clickhouse --lib "
+    "--features any,json,migrate,offline,bigdecimal,rust_decimal,chrono,time,uuid,_tls-rustls",
+    comment="unit test sqlx-clickhouse",
+    tag="unit_clickhouse",
 )
 
 #
@@ -381,6 +389,31 @@ for runtime in RUNTIMES:
                     database_url_args="ssl-mode=required",
                     service=f"mariadb_{version}",
                     tag=f"mariadb_{version}_tls_rsa_{runtime}",
+                )
+
+        #
+        # clickhouse
+        #
+
+        for version in CLICKHOUSE_VERSIONS:
+            features = f"any,clickhouse,macros,migrate,_unstable-all-types,runtime-{runtime},tls-{tls}"
+
+            run(
+                f"cargo test --no-default-features --features {features}",
+                comment=f"test clickhouse {version}",
+                service=f"clickhouse_{version}",
+                tag=f"clickhouse_{version}_{runtime}",
+            )
+
+            ## +ssl
+            if tls != "none":
+                run(
+                    f"cargo test --no-default-features --features {features}",
+                    comment=f"test clickhouse {version} ssl",
+                    database_url_args="ssl-mode=verify_ca&ssl-ca=.%2Ftests%2Fcerts%2Fca.crt",
+                    service=f"clickhouse_{version}",
+                    tag=f"clickhouse_{version}_ssl_{runtime}",
+                    port=8443,
                 )
 
 # TODO: Use [grcov] if available

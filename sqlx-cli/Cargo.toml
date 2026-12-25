@@ -53,13 +53,14 @@ features = [
 ]
 
 [features]
-default = ["postgres", "sqlite", "mysql", "native-tls", "completions", "sqlx-toml"]
+default = ["postgres", "sqlite", "mysql", "clickhouse", "native-tls", "completions", "sqlx-toml"]
 
 # TLS options
 rustls = ["sqlx/tls-rustls"]
 native-tls = ["sqlx/tls-native-tls"]
 
 # databases
+clickhouse = ["sqlx/clickhouse"]
 mysql = ["sqlx/mysql"]
 mysql-rsa = ["sqlx/mysql-rsa"]
 postgres = ["sqlx/postgres"]

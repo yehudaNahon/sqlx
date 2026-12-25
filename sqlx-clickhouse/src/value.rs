@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cmp;
 use std::str::from_utf8;
 
 use bytes::Bytes;
@@ -211,7 +212,7 @@ impl<'r, const N: usize> Iterator for Elements<'r, N> {
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         // A malformed length must not cause a large allocation.
-        (self.len.min(self.reader.remaining()), Some(self.len))
+        (cmp::min(self.len, self.reader.remaining()), Some(self.len))
     }
 }
 

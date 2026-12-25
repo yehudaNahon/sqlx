@@ -20,7 +20,7 @@ def docker_compose_command():
     return None
 
 
-def start_database(driver, database, cwd):
+def start_database(driver, database, cwd, port=None):
     if driver == "sqlite":
         database = path.join(cwd, database)
         (base_path, ext) = path.splitext(database)
@@ -64,11 +64,17 @@ def start_database(driver, database, cwd):
         raise RuntimeError(f"no container found for {driver}")
 
     # determine appropriate port for driver
-    if driver.startswith("mysql") or driver.startswith("mariadb"):
+    if port is not None:
+        pass
+
+    elif driver.startswith("mysql") or driver.startswith("mariadb"):
         port = 3306
 
     elif driver.startswith("postgres"):
         port = 5432
+
+    elif driver.startswith("clickhouse"):
+        port = 8123
 
     else:
         raise NotImplementedError
@@ -115,6 +121,9 @@ def start_database(driver, database, cwd):
 
     elif driver.startswith("postgres"):
         return f"postgres://postgres{password}@localhost:{port}/{database}"
+
+    elif driver.startswith("clickhouse"):
+        return f"clickhouse://default{password}@localhost:{port}/{database}"
 
     else:
         raise NotImplementedError

@@ -20,6 +20,10 @@ database-url-var = "FOO_DATABASE_URL"
 # Configuration of SQLx database drivers (**applies to macros and sqlx-cli only**)
 [drivers]
 
+# Configure ClickHouse databases in macros and sqlx-cli.
+[drivers.clickhouse]
+# No fields implemented yet. This key is only used to validate parsing.
+
 # Configure MySQL databases in macros and sqlx-cli.
 [drivers.mysql]
 # No fields implemented yet. This key is only used to validate parsing.

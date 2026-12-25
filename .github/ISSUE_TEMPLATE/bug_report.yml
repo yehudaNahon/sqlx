@@ -43,7 +43,7 @@ body:
     id: db-server-and-version
     attributes:
       label: Database server and version
-      placeholder: MySQL / Postgres / SQLite <x.y.z>
+      placeholder: ClickHouse / MySQL / Postgres / SQLite <x.y.z>
     validations:
       required: true
   - type: input

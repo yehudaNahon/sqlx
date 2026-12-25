@@ -40,6 +40,8 @@ For more details, run `sqlx <command> --help`.
 ```dotenv
 # Postgres
 DATABASE_URL=postgres://postgres@localhost/my_database
+# ClickHouse
+# DATABASE_URL=clickhouse://default:password@localhost:8123/my_database
 ```
 
 ### Create/drop the database at `DATABASE_URL`

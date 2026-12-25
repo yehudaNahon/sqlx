@@ -84,6 +84,7 @@ to manage test databases.
 | Postgres | Yes                     |
 | MySQL    | Yes                     |
 | SQLite   | No<sup>2</sup>          |
+| ClickHouse | Yes                   |
 
 Test databases are automatically cleaned up as tests succeed, but failed tests will leave their databases in-place
 to facilitate debugging. Note that to simplify the implementation, panics are _always_ considered to be failures,

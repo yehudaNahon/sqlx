@@ -11,6 +11,8 @@ use crate::{ClickHouse, ClickHouseConnectOptions};
 mod describe;
 mod executor;
 mod http;
+#[cfg(feature = "offline")]
+mod origin;
 mod request;
 mod response;
 mod tls;

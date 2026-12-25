@@ -9,18 +9,21 @@
 //!
 //! | Database | Version | Driver |
 //! | - | - | - |
+//! | [ClickHouse] | 25.8+ | [`clickhouse`] |
 //! | [MariaDB] | 10.1+ | [`mysql`] |
 //! | [Microsoft SQL Server] | 2019 | [`mssql`] (Pending a full rewrite) |
 //! | [MySQL] | 5.6, 5.7, 8.0 | [`mysql`] |
 //! | [PostgreSQL] | 13+ | [`postgres`] |
 //! | [SQLite] | 3.20.1+ | [`sqlite`] |
 //!
+//! [ClickHouse]: https://clickhouse.com/
 //! [MariaDB]: https://mariadb.com/
 //! [MySQL]: https://www.mysql.com/
 //! [Microsoft SQL Server]: https://www.microsoft.com/en-us/sql-server
 //! [PostgreSQL]: https://www.postgresql.org/
 //! [SQLite]: https://www.sqlite.org/
 //!
+//! [`clickhouse`]: crate::clickhouse
 //! [`mysql`]: crate::mysql
 //! [`postgres`]: crate::postgres
 //! [`mssql`]: crate::mssql

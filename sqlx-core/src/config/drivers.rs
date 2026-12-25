@@ -18,6 +18,11 @@ use std::error::Error;
     serde(default, rename_all = "kebab-case", deny_unknown_fields)
 )]
 pub struct Config {
+    /// Configuration for the ClickHouse database driver.
+    ///
+    /// See [`ClickHouseConfig`] for details.
+    pub clickhouse: ClickHouseConfig,
+
     /// Configuration for the MySQL database driver.
     ///
     /// See [`MySqlConfig`] for details.
@@ -37,6 +42,17 @@ pub struct Config {
     ///
     /// See [`ExternalDriverConfig`] for details.
     pub external: ExternalDriverConfig,
+}
+
+/// Configuration for the ClickHouse database driver.
+#[derive(Debug, Default)]
+#[cfg_attr(
+    feature = "sqlx-toml",
+    derive(serde::Deserialize),
+    serde(default, rename_all = "kebab-case", deny_unknown_fields)
+)]
+pub struct ClickHouseConfig {
+    // No fields implemented yet. This key is only used to validate parsing.
 }
 
 /// Configuration for the MySQL database driver.

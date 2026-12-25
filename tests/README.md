@@ -33,6 +33,7 @@ Run by prefix (uses `tag.startswith`):
     $ ./x.py --target postgres_17_tokio
     $ ./x.py --target mysql_8
     $ ./x.py --target mariadb_10_11
+    $ ./x.py --target clickhouse_latest
 
 Note: integration tags do not include TLS, so a target like `postgres_17_tokio`
 still runs all `TLS_VARIANTS`. To limit TLS locally, edit `TLS_VARIANTS` (and
@@ -52,7 +53,8 @@ Pass extra args to cargo:
     $ ./x.py -- --nocapture
 
 To shrink the matrix globally, edit the lists at the top of `tests/x.py`:
-`CHECK_TLS`, `TLS_VARIANTS`, `POSTGRES_VERSIONS`, `MYSQL_VERSIONS`, `MARIADB_VERSIONS`.
+`CHECK_TLS`, `TLS_VARIANTS`, `POSTGRES_VERSIONS`, `MYSQL_VERSIONS`, `MARIADB_VERSIONS`,
+`CLICKHOUSE_VERSIONS`.
 
 If you see test failures, or want to run a more specific set of tests against a specific database, you can specify both the features to be tests and the DATABASE_URL. e.g.
 

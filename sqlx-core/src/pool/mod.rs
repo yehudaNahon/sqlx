@@ -20,6 +20,7 @@
 //! * [MySqlPool][crate::mysql::MySqlPool] (MySQL)
 //! * [PgPool][crate::postgres::PgPool] (PostgreSQL)
 //! * [SqlitePool][crate::sqlite::SqlitePool] (SQLite)
+//! * [ClickHousePool][crate::clickhouse::ClickHousePool] (ClickHouse)
 //!
 //! # Opening a connection pool
 //!
@@ -132,6 +133,7 @@ mod options;
 /// * [MySqlPool][crate::mysql::MySqlPool] (MySQL)
 /// * [PgPool][crate::postgres::PgPool] (PostgreSQL)
 /// * [SqlitePool][crate::sqlite::SqlitePool] (SQLite)
+/// * [ClickHousePool][crate::clickhouse::ClickHousePool] (ClickHouse)
 ///
 /// [web::ThinData]: https://docs.rs/actix-web/4.9.0/actix_web/web/struct.ThinData.html
 ///
@@ -275,6 +277,7 @@ impl<DB: Database> Pool<DB> {
     /// * Postgres: [`PgConnectOptions`][crate::postgres::PgConnectOptions]
     /// * MySQL: [`MySqlConnectOptions`][crate::mysql::MySqlConnectOptions]
     /// * SQLite: [`SqliteConnectOptions`][crate::sqlite::SqliteConnectOptions]
+    /// * ClickHouse: [`ClickHouseConnectOptions`][crate::clickhouse::ClickHouseConnectOptions]
     /// * MSSQL: [`MssqlConnectOptions`][crate::mssql::MssqlConnectOptions]
     ///
     /// The default configuration is mainly suited for testing and light-duty applications.
@@ -308,6 +311,7 @@ impl<DB: Database> Pool<DB> {
     /// * Postgres: [`PgConnectOptions`][crate::postgres::PgConnectOptions]
     /// * MySQL: [`MySqlConnectOptions`][crate::mysql::MySqlConnectOptions]
     /// * SQLite: [`SqliteConnectOptions`][crate::sqlite::SqliteConnectOptions]
+    /// * ClickHouse: [`ClickHouseConnectOptions`][crate::clickhouse::ClickHouseConnectOptions]
     /// * MSSQL: [`MssqlConnectOptions`][crate::mssql::MssqlConnectOptions]
     ///
     /// The default configuration is mainly suited for testing and light-duty applications.

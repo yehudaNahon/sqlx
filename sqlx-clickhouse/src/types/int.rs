@@ -1,4 +1,5 @@
 use std::any::type_name;
+use std::cmp;
 
 use crate::decode::Decode;
 use crate::encode::{Encode, IsNull};
@@ -63,7 +64,7 @@ where
     let result = if signed {
         read_i128(bytes).and_then(|value| T::try_from(value).ok())
     } else {
-        let (low, high) = bytes.split_at(bytes.len().min(16));
+        let (low, high) = bytes.split_at(cmp::min(bytes.len(), 16));
         let mut wide = [0; 16];
         wide[..low.len()].copy_from_slice(low);
         high.iter()
@@ -85,7 +86,7 @@ where
 pub(crate) fn read_i128(bytes: &[u8]) -> Option<i128> {
     let is_negative = bytes.last().is_some_and(|byte| byte & 0x80 != 0);
     let fill = if is_negative { 0xff } else { 0 };
-    let (low, high) = bytes.split_at(bytes.len().min(16));
+    let (low, high) = bytes.split_at(cmp::min(bytes.len(), 16));
     let mut wide = [fill; 16];
     wide[..low.len()].copy_from_slice(low);
     let value = i128::from_le_bytes(wide);

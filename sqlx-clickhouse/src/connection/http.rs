@@ -1,5 +1,6 @@
 //! An HTTP/1.1 client that does not need a background task.
 
+use std::cmp;
 use std::error::Error as _;
 use std::future::{poll_fn, Future};
 use std::io;
@@ -131,7 +132,7 @@ impl HttpStream {
     /// Wait for the head of the response.
     ///
     /// If the request was not sent because the connection is closed, the error returns the request.
-    pub(super) async fn response(&mut self) -> Result<Parts, TrySendError<Request<Body>>> {
+    pub(super) async fn response(&mut self) -> Result<Parts, Box<TrySendError<Request<Body>>>> {
         let result = poll_fn(|cx| {
             self.poll_driver(cx);
             match &mut self.exchange {
@@ -154,7 +155,7 @@ impl HttpStream {
             Err(error) => {
                 self.exchange = Exchange::Idle;
                 self.driver = None;
-                Err(error)
+                Err(Box::new(error))
             }
         }
     }
@@ -267,7 +268,7 @@ impl hyper::rt::Read for SocketIo {
         mut buf: ReadBufCursor<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let len = buf.remaining().min(this.scratch.len());
+        let len = cmp::min(buf.remaining(), this.scratch.len());
         loop {
             match this.socket.try_read(&mut &mut this.scratch[..len]) {
                 Ok(read) => {

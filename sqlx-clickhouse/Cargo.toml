@@ -32,6 +32,8 @@ sqlx-core = { workspace = true }
 # HTTP protocol
 http-body-util = { version = "0.1.3", features = ["channel"] }
 hyper = { version = "1.6.0", features = ["client", "http1"] }
+# The minimum version that the `channel` feature of `http-body-util` compiles with.
+tokio = { version = "1.40.0", default-features = false, features = ["sync"] }
 
 # Futures crates
 futures-core = { version = "0.3.32", default-features = false }

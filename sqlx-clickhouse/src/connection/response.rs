@@ -1,5 +1,6 @@
 //! Decodes response bodies.
 
+use std::cmp;
 use std::io;
 
 use bytes::{Bytes, BytesMut};
@@ -158,7 +159,7 @@ impl BodyReader {
                 Err(ReadError::Invalid(message)) => return Err(Error::Protocol(message)),
                 Err(error @ ReadError::Incomplete(missing)) => {
                     let missing = if self.visible > LARGE_VALUE_LEN {
-                        missing.max(self.visible / 2)
+                        cmp::max(missing, self.visible / 2)
                     } else {
                         missing
                     };

@@ -20,7 +20,7 @@ async fn test_query() -> anyhow::Result<()> {
     let email: Option<String> = account.email;
     assert_eq!((id, &*name, email), (1, "Herp Derpinson", None));
 
-    let tweet = sqlx::query!("SELECT * FROM tweet WHERE id = ?", 1_u64)
+    let tweet = sqlx::query!("SELECT id, text, owner_id FROM tweet WHERE id = ?", 1_u64)
         .fetch_optional(&mut conn)
         .await?
         .unwrap();
@@ -345,6 +345,8 @@ async fn test_from_row() -> anyhow::Result<()> {
     Ok(())
 }
 
+// The macros report that both `chrono` and `time` are enabled.
+#[allow(deprecated)]
 #[sqlx_macros::test]
 async fn test_types_of_other_crates() -> anyhow::Result<()> {
     let mut conn = new::<ClickHouse>().await?;
