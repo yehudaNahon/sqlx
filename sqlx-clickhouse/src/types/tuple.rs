@@ -16,36 +16,13 @@ pub struct ClickHouseTupleEncoder {
 
 impl ClickHouseTupleEncoder {
     #[doc(hidden)]
-    pub fn encode<'q, T>(&mut self, value: T) -> Result<&mut Self, BoxDynError>
+    pub fn encode<'q, T>(&mut self, name: &'static str, value: T) -> Result<(), BoxDynError>
     where
         T: Encode<'q, ClickHouse>,
     {
-        self.push(None, value)
-    }
-
-    #[doc(hidden)]
-    pub fn encode_field<'q, T>(
-        &mut self,
-        name: &'static str,
-        value: T,
-    ) -> Result<&mut Self, BoxDynError>
-    where
-        T: Encode<'q, ClickHouse>,
-    {
-        self.push(Some(name), value)
-    }
-
-    fn push<'q, T>(
-        &mut self,
-        name: Option<&'static str>,
-        value: T,
-    ) -> Result<&mut Self, BoxDynError>
-    where
-        T: Encode<'q, ClickHouse>,
-    {
-        self.items
-            .push((name, ClickHouseArgumentBuffer::encode(value)?));
-        Ok(self)
+        let value = ClickHouseArgumentBuffer::encode(value)?;
+        self.items.push((Some(name), value));
+        Ok(())
     }
 
     #[doc(hidden)]
@@ -57,21 +34,17 @@ impl ClickHouseTupleEncoder {
 /// Decodes the fields of a tuple, for `#[derive(sqlx::Decode)]`.
 #[doc(hidden)]
 pub struct ClickHouseTupleDecoder<'r> {
+    value: ClickHouseValueRef<'r>,
     fields: Vec<ClickHouseValueRef<'r>>,
-    names: Vec<Option<String>>,
     index: usize,
 }
 
 impl<'r> ClickHouseTupleDecoder<'r> {
     #[doc(hidden)]
     pub fn new(value: ClickHouseValueRef<'r>) -> Result<Self, BoxDynError> {
-        let names = match value.kind() {
-            TypeKind::Tuple(fields) => fields.iter().map(|(name, _)| name.clone()).collect(),
-            _ => Vec::new(),
-        };
         Ok(Self {
             fields: value.fields()?,
-            names,
+            value,
             index: 0,
         })
     }
@@ -82,10 +55,11 @@ impl<'r> ClickHouseTupleDecoder<'r> {
     where
         T: Decode<'r, ClickHouse> + Type<ClickHouse>,
     {
-        let index = if self.names.iter().all(Option::is_some) {
-            self.names.iter().position(|n| n.as_deref() == Some(name))
-        } else {
-            Some(self.index)
+        let index = match self.value.kind() {
+            TypeKind::Tuple(fields) if fields.iter().all(|(known, _)| known.is_some()) => fields
+                .iter()
+                .position(|(known, _)| known.as_deref() == Some(name)),
+            _ => Some(self.index),
         };
         self.index += 1;
 
@@ -103,7 +77,7 @@ macro_rules! impl_tuple {
 
         impl<$($ty: Type<ClickHouse>),+> Type<ClickHouse> for ($($ty,)+) {
             fn type_info() -> ClickHouseTypeInfo {
-                TypeKind::Tuple(vec![$((None, $ty::type_info())),+]).into()
+                ClickHouseTypeInfo::tuple([$($ty::type_info()),+])
             }
 
             fn compatible(ty: &ClickHouseTypeInfo) -> bool {
@@ -121,9 +95,9 @@ macro_rules! impl_tuple {
                 &self,
                 buf: &mut ClickHouseArgumentBuffer,
             ) -> Result<IsNull, BoxDynError> {
-                let mut encoder = ClickHouseTupleEncoder::default();
-                $(encoder.encode(&self.$index)?;)+
-                encoder.finish(buf)
+                buf.put(Value::Tuple(vec![
+                    $((None, ClickHouseArgumentBuffer::encode(&self.$index)?)),+
+                ]))
             }
         }
 

@@ -5,6 +5,7 @@ use chrono::{
 use crate::decode::Decode;
 use crate::encode::{Encode, IsNull};
 use crate::error::BoxDynError;
+use crate::protocol::value::NANOS_PER_SECOND;
 use crate::types::datetime::*;
 use crate::types::{ClickHouseHasArrayType, Type};
 use crate::{ClickHouse, ClickHouseArgumentBuffer, ClickHouseTypeInfo, ClickHouseValueRef};
@@ -36,7 +37,7 @@ impl<Tz: TimeZone> Encode<'_, ClickHouse> for DateTime<Tz> {
 
 impl Decode<'_, ClickHouse> for DateTime<Utc> {
     fn decode(value: ClickHouseValueRef<'_>) -> Result<Self, BoxDynError> {
-        let nanos = decode_datetime(&value)?;
+        let nanos = value.timestamp_nanos()?;
         let seconds = i64::try_from(nanos.div_euclid(NANOS_PER_SECOND))?;
         let fraction = u32::try_from(nanos.rem_euclid(NANOS_PER_SECOND))?;
         DateTime::from_timestamp(seconds, fraction)
@@ -97,7 +98,7 @@ impl Encode<'_, ClickHouse> for NaiveDate {
 impl Decode<'_, ClickHouse> for NaiveDate {
     fn decode(value: ClickHouseValueRef<'_>) -> Result<Self, BoxDynError> {
         EPOCH
-            .checked_add_signed(TimeDelta::days(decode_date(&value)?.into()))
+            .checked_add_signed(TimeDelta::days(value.days()?.into()))
             .ok_or_else(|| "the date is out of range for `chrono::NaiveDate`".into())
     }
 }
@@ -120,15 +121,10 @@ impl Encode<'_, ClickHouse> for NaiveTime {
 
 impl Decode<'_, ClickHouse> for NaiveTime {
     fn decode(value: ClickHouseValueRef<'_>) -> Result<Self, BoxDynError> {
-        let nanos = u64::try_from(decode_time(&value)?).ok();
-        nanos
-            .and_then(|nanos| {
-                NaiveTime::from_num_seconds_from_midnight_opt(
-                    u32::try_from(nanos / 1_000_000_000).ok()?,
-                    u32::try_from(nanos % 1_000_000_000).ok()?,
-                )
-            })
-            .ok_or_else(|| "the value is not a time of day; use `chrono::TimeDelta`".into())
+        match NaiveTime::MIN.overflowing_add_signed(TimeDelta::decode(value)?) {
+            (time, 0) => Ok(time),
+            _ => Err("the value is not a time of day; use `chrono::TimeDelta`".into()),
+        }
     }
 }
 
@@ -151,6 +147,6 @@ impl Encode<'_, ClickHouse> for TimeDelta {
 
 impl Decode<'_, ClickHouse> for TimeDelta {
     fn decode(value: ClickHouseValueRef<'_>) -> Result<Self, BoxDynError> {
-        decode_time(&value).map(TimeDelta::nanoseconds)
+        Ok(TimeDelta::nanoseconds(value.time_nanos()?.try_into()?))
     }
 }

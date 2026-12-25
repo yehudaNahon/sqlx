@@ -105,7 +105,7 @@ pub fn expand_struct_encode(
                 let mut encoder =
                     ::sqlx::clickhouse::types::ClickHouseTupleEncoder::default();
 
-                #(encoder.encode_field(#names, &self.#ids)?;)*
+                #(encoder.encode(#names, &self.#ids)?;)*
 
                 encoder.finish(buf)
             }

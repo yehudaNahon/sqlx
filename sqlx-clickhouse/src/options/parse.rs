@@ -87,7 +87,7 @@ impl ClickHouseConnectOptions {
             "clickhouse://{}@{}:{}",
             encode(&self.username),
             self.host,
-            self.effective_port(),
+            self.get_port(),
         ))
         .expect("BUG: generated un-parseable URL");
 
@@ -100,7 +100,7 @@ impl ClickHouseConnectOptions {
 
         let ssl = self.ssl.options();
         let mut query = url.query_pairs_mut();
-        query.append_pair("ssl-mode", self.effective_ssl_mode().as_str());
+        query.append_pair("ssl-mode", self.get_ssl_mode().as_str());
 
         for (key, input) in [
             ("ssl-ca", &ssl.ssl_ca),
@@ -153,8 +153,8 @@ mod tests {
         assert_eq!(options.username, "default");
         assert_eq!(options.password, None);
         assert_eq!(options.database, None);
-        assert_eq!(options.effective_port(), 8123);
-        assert_eq!(options.effective_ssl_mode(), ClickHouseSslMode::Disabled);
+        assert_eq!(options.get_port(), 8123);
+        assert_eq!(options.get_ssl_mode(), ClickHouseSslMode::Disabled);
     }
 
     #[test]
@@ -163,14 +163,14 @@ mod tests {
         assert_eq!(options.username, "us@er");
         assert_eq!(options.password.as_deref(), Some("p/a%:ss"));
         assert_eq!(options.database.as_deref(), Some("my db"));
-        assert_eq!(options.effective_port(), 9123);
+        assert_eq!(options.get_port(), 9123);
     }
 
     #[test]
     fn selects_tls_from_the_port() {
         let mode = |url: &str| {
             let options = parse(url);
-            (options.effective_port(), options.effective_ssl_mode())
+            (options.get_port(), options.get_ssl_mode())
         };
         assert_eq!(
             mode("clickhouse://h:8443"),

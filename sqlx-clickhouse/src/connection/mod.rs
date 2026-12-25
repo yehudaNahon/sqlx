@@ -3,7 +3,6 @@ use std::future::Future;
 
 pub(crate) use sqlx_core::connection::*;
 use sqlx_core::rt;
-use sqlx_core::sql_str::SqlSafeStr;
 
 use crate::error::Error;
 use crate::transaction::{Transaction, TransactionState};
@@ -31,30 +30,29 @@ pub struct ClickHouseConnection {
     pub(crate) inner: Box<ConnectionInner>,
 }
 
+/// `running` is the query that uses `http`. `migration_lock` holds the lock while migrations run.
 pub(crate) struct ConnectionInner {
     pub(crate) options: ClickHouseConnectOptions,
     http: Option<HttpStream>,
     server: Server,
     session_id: Option<String>,
-    /// The query that uses `http`.
     running: Option<RunningQuery>,
     pub(crate) transaction: TransactionState,
-    /// Holds the lock while migrations run.
     #[cfg(feature = "migrate")]
-    pub(crate) migration_lock: Option<crate::migrate::MigrationLock>,
+    pub(crate) migration_lock: Option<ClickHouseConnection>,
 }
 
 struct RunningQuery {
-    id: String,
+    id: Option<String>,
     is_read_only: bool,
-    is_upload: bool,
 }
 
 /// The properties of the server and the user that change how the driver works.
+///
+/// If `is_locked` is set, the user cannot change settings.
 #[derive(Debug, Clone, Copy, Default)]
 struct Server {
     version: (u32, u32),
-    /// The user cannot change settings.
     is_locked: bool,
 }
 
@@ -76,7 +74,7 @@ impl ConnectionInner {
 impl ClickHouseConnection {
     pub(crate) async fn establish(options: &ClickHouseConnectOptions) -> Result<Self, Error> {
         let mut inner = ConnectionInner::new(options.clone());
-        inner.server = inner.identify_server().await?;
+        inner.identify_server().await?;
         Ok(Self {
             inner: Box::new(inner),
         })
@@ -147,17 +145,10 @@ impl Connection for ClickHouseConnection {
         Transaction::begin(self, None)
     }
 
-    fn begin_with(
-        &mut self,
-        statement: impl SqlSafeStr,
-    ) -> impl Future<Output = Result<Transaction<'_, Self::Database>, Error>> + Send + '_
-    where
-        Self: Sized,
-    {
-        Transaction::begin(self, Some(statement.into_sql_str()))
+    /// The buffers belong to the HTTP connection. The next query opens a new one.
+    fn shrink_buffers(&mut self) {
+        self.inner.release_http();
     }
-
-    fn shrink_buffers(&mut self) {}
 
     #[doc(hidden)]
     fn flush(&mut self) -> impl Future<Output = Result<(), Error>> + Send + '_ {

@@ -72,21 +72,9 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    #[cfg(feature = "_rt-tokio")]
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        return JoinHandle::Tokio(handle.spawn(fut));
-    }
-
-    cfg_if! {
-        if #[cfg(feature = "_rt-async-global-executor")] {
-            JoinHandle::AsyncTask(Some(async_global_executor::spawn(fut)))
-        } else if #[cfg(feature = "_rt-smol")] {
-            JoinHandle::AsyncTask(Some(smol::spawn(fut)))
-        } else if #[cfg(feature = "_rt-async-std")] {
-            JoinHandle::AsyncStd(async_std::task::spawn(fut))
-        } else {
-            missing_rt(fut)
-        }
+    match try_spawn(fut) {
+        Some(handle) => handle,
+        None => missing_rt(()),
     }
 }
 
@@ -96,12 +84,23 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    let has_runtime = cfg!(any(feature = "_rt-async-task", feature = "_rt-async-std"));
-
     #[cfg(feature = "_rt-tokio")]
-    let has_runtime = has_runtime || rt_tokio::available();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        return Some(JoinHandle::Tokio(handle.spawn(fut)));
+    }
 
-    has_runtime.then(|| spawn(fut))
+    cfg_if! {
+        if #[cfg(feature = "_rt-async-global-executor")] {
+            Some(JoinHandle::AsyncTask(Some(async_global_executor::spawn(fut))))
+        } else if #[cfg(feature = "_rt-smol")] {
+            Some(JoinHandle::AsyncTask(Some(smol::spawn(fut))))
+        } else if #[cfg(feature = "_rt-async-std")] {
+            Some(JoinHandle::AsyncStd(async_std::task::spawn(fut)))
+        } else {
+            drop(fut);
+            None
+        }
+    }
 }
 
 #[track_caller]

@@ -11,7 +11,7 @@ use sqlx_core::value::{Value, ValueRef};
 use crate::decode::Decode;
 use crate::error::BoxDynError;
 use crate::protocol::integer::{format_le, insert_point};
-use crate::protocol::value::{format_date, format_time, format_utc, format_uuid, nanos_per_tick};
+use crate::protocol::value::{format_date, format_time, format_utc, format_uuid};
 use crate::type_info::TypeKind;
 use crate::types::ClickHouseInterval;
 use crate::{ClickHouse, ClickHouseTypeInfo, ClickHouseValue, ClickHouseValueRef};
@@ -110,28 +110,24 @@ impl<'a> RustType<'a> {
 
     /// Get the type for a value that is not `NULL`.
     fn name(&mut self, ty: &ClickHouseTypeInfo) -> Result<String, Error> {
-        let feature = |is_enabled: bool, name: &str| {
-            if is_enabled {
-                Ok(name.to_owned())
-            } else {
-                Err(Error::NoMappingFound)
-            }
-        };
         Ok(match ty.non_null().kind() {
+            TypeKind::Int { .. } | TypeKind::Uuid | TypeKind::Json
+                if ClickHouse::get_feature_gate(ty).is_some() =>
+            {
+                return Err(Error::NoMappingFound)
+            }
             TypeKind::Bool => "bool".into(),
             TypeKind::Int { signed, bytes } if *bytes <= 16 => {
                 format!("{}{}", if *signed { 'i' } else { 'u' }, bytes * 8)
             }
-            TypeKind::Int { .. } => {
-                feature(cfg!(feature = "bigdecimal"), "sqlx::types::BigDecimal")?
-            }
+            TypeKind::Int { .. } => "sqlx::types::BigDecimal".into(),
             TypeKind::Float { bytes: 8 } => "f64".into(),
             TypeKind::Float { .. } => "f32".into(),
             TypeKind::Decimal { .. } => self.numeric()?.into(),
             TypeKind::String | TypeKind::Enum { .. } => "String".into(),
             TypeKind::FixedString(_) => "Vec<u8>".into(),
-            TypeKind::Uuid => feature(cfg!(feature = "uuid"), "sqlx::types::Uuid")?,
-            TypeKind::Json => feature(cfg!(feature = "json"), "sqlx::types::JsonValue")?,
+            TypeKind::Uuid => "sqlx::types::Uuid".into(),
+            TypeKind::Json => "sqlx::types::JsonValue".into(),
             TypeKind::Ipv4 => "std::net::Ipv4Addr".into(),
             TypeKind::Ipv6 => "std::net::Ipv6Addr".into(),
             TypeKind::Date | TypeKind::Date32 => self
@@ -258,8 +254,8 @@ impl Debug for DebugText {
 }
 
 impl Decode<'_, ClickHouse> for DebugText {
+    /// Causes an `UnexpectedNullError` for `NULL`.
     fn decode(value: ClickHouseValueRef<'_>) -> Result<Self, BoxDynError> {
-        // Causes an `UnexpectedNullError` for `NULL`.
         value.as_bytes()?;
         debug_text(&value).map(Self)
     }
@@ -271,8 +267,6 @@ fn debug_text(value: &ClickHouseValueRef<'_>) -> Result<String, BoxDynError> {
     }
 
     let bytes = value.as_bytes()?;
-    let integer = || format_le(bytes, true);
-    let ticks = || integer().parse::<i128>();
     let list =
         |open: &str, items: Vec<String>, close: &str| format!("{open}{}{close}", items.join(", "));
 
@@ -283,7 +277,7 @@ fn debug_text(value: &ClickHouseValueRef<'_>) -> Result<String, BoxDynError> {
         TypeKind::Float { .. } => {
             format!("{:?}", <f64 as Decode<ClickHouse>>::decode(value.clone())?)
         }
-        TypeKind::Decimal { scale, .. } => insert_point(&integer(), *scale),
+        TypeKind::Decimal { scale, .. } => insert_point(&format_le(bytes, true), *scale),
         TypeKind::String | TypeKind::FixedString(_) | TypeKind::Json => {
             match std::str::from_utf8(bytes) {
                 Ok(text) => format!("{text:?}"),
@@ -298,23 +292,12 @@ fn debug_text(value: &ClickHouseValueRef<'_>) -> Result<String, BoxDynError> {
                 <std::net::IpAddr as Decode<ClickHouse>>::decode(value.clone())?
             )
         }
-        TypeKind::Date => format_date(u16::from_le_bytes(value.fixed()?).into()),
-        TypeKind::Date32 => format_date(i32::from_le_bytes(value.fixed()?).into()),
-        TypeKind::DateTime { .. } => {
-            let seconds = u32::from_le_bytes(value.fixed()?);
-            format!(
-                "{}Z",
-                format_utc(i128::from(seconds) * nanos_per_tick(0), 0)
-            )
-        }
+        TypeKind::Date | TypeKind::Date32 => format_date(value.days()?.into()),
+        TypeKind::DateTime { .. } => format!("{}Z", format_utc(value.timestamp_nanos()?, 0)),
         TypeKind::DateTime64 { precision, .. } => {
-            let nanos = ticks()? * nanos_per_tick(*precision);
-            format!("{}Z", format_utc(nanos, *precision))
+            format!("{}Z", format_utc(value.timestamp_nanos()?, *precision))
         }
-        kind @ TypeKind::Time => format_time(ticks()? * nanos_per_tick(0), kind),
-        kind @ TypeKind::Time64 { precision } => {
-            format_time(ticks()? * nanos_per_tick(*precision), kind)
-        }
+        kind @ (TypeKind::Time | TypeKind::Time64 { .. }) => format_time(value.time_nanos()?, kind),
         TypeKind::Interval(_) => {
             let ClickHouseInterval { value, unit } = Decode::<ClickHouse>::decode(value.clone())?;
             format!("{value} {unit:?}")

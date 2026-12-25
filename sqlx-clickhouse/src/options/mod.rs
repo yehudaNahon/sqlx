@@ -132,23 +132,9 @@ impl ClickHouseConnectOptions {
         }
     }
 
-    pub(crate) fn effective_port(&self) -> u16 {
-        self.port.unwrap_or(match self.ssl.options().ssl_mode {
-            None | Some(ClickHouseSslMode::Disabled) => HTTP_PORT,
-            Some(_) => HTTPS_PORT,
-        })
-    }
-
-    pub(crate) fn effective_ssl_mode(&self) -> ClickHouseSslMode {
-        self.ssl.options().ssl_mode.unwrap_or(match self.port {
-            Some(HTTPS_PORT) if self.socket.is_none() => ClickHouseSslMode::VerifyIdentity,
-            _ => ClickHouseSslMode::Disabled,
-        })
-    }
-
     pub(crate) fn uses_certificate_login(&self) -> bool {
         self.ssl.options().ssl_client_cert.is_some()
-            && self.effective_ssl_mode() != ClickHouseSslMode::Disabled
+            && self.get_ssl_mode() != ClickHouseSslMode::Disabled
     }
 
     /// Sets the name of the host to connect to.
@@ -217,11 +203,7 @@ impl ClickHouseConnectOptions {
     ///     .setting("async_insert", "0");
     /// ```
     pub fn setting(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        let name = name.into();
-        if name != "role" {
-            self.settings.retain(|(known, _)| *known != name);
-        }
-        self.settings.push((name, value.into()));
+        set_parameter(&mut self.settings, name.into(), value.into());
         self
     }
 
@@ -354,7 +336,10 @@ impl ClickHouseConnectOptions {
 
     /// Get the server's port.
     pub fn get_port(&self) -> u16 {
-        self.effective_port()
+        self.port.unwrap_or(match self.ssl.options().ssl_mode {
+            None | Some(ClickHouseSslMode::Disabled) => HTTP_PORT,
+            Some(_) => HTTPS_PORT,
+        })
     }
 
     /// Get the current Unix socket path, if set.
@@ -374,6 +359,17 @@ impl ClickHouseConnectOptions {
 
     /// Get the SSL mode that the connection uses.
     pub fn get_ssl_mode(&self) -> ClickHouseSslMode {
-        self.effective_ssl_mode()
+        self.ssl.options().ssl_mode.unwrap_or(match self.port {
+            Some(HTTPS_PORT) if self.socket.is_none() => ClickHouseSslMode::VerifyIdentity,
+            _ => ClickHouseSslMode::Disabled,
+        })
     }
+}
+
+/// Set a parameter of a request. `role` can have more than one value.
+pub(crate) fn set_parameter(parameters: &mut Vec<(String, String)>, name: String, value: String) {
+    if name != "role" {
+        parameters.retain(|(known, _)| *known != name);
+    }
+    parameters.push((name, value));
 }

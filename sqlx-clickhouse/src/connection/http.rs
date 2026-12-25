@@ -35,20 +35,19 @@ pub(crate) type BodySender = Sender<Bytes, io::Error>;
 
 type SendResult = Result<Response<Incoming>, TrySendError<Request<Body>>>;
 
+/// The state is `Responded` if the server responded before the end of an upload.
 enum Exchange {
     Idle,
     Sent(Pin<Box<dyn Future<Output = SendResult> + Send + Sync>>),
-    /// The server responded before the end of an upload.
     Responded(Box<SendResult>),
     Receiving(Incoming),
 }
 
-/// One HTTP connection. Its methods also drive the I/O.
+/// One HTTP connection, without a driver after it is closed. Its methods also drive the I/O.
 ///
 /// All methods are cancel-safe: the state of the exchange stays in this struct.
 pub(super) struct HttpStream {
     sender: SendRequest<Body>,
-    /// `None` after the connection is closed.
     driver: Option<Connection<SocketIo, Body>>,
     exchange: Exchange,
     idle_since: Instant,
@@ -60,7 +59,7 @@ impl HttpStream {
         let socket = match &options.socket {
             Some(path) => net::connect_uds(path, MaybeUpgradeTls(options)).await??,
             None => {
-                let port = options.effective_port();
+                let port = options.get_port();
                 net::connect_tcp((&options.host).into(), port, MaybeUpgradeTls(options)).await??
             }
         };
@@ -78,15 +77,6 @@ impl HttpStream {
         })
     }
 
-    fn poll_driver(&mut self, cx: &mut Context<'_>) {
-        if let Some(driver) = &mut self.driver {
-            // `hyper` reports an I/O error also to the current exchange.
-            if Pin::new(driver).poll(cx).is_ready() {
-                self.driver = None;
-            }
-        }
-    }
-
     pub(super) fn is_idle(&self) -> bool {
         matches!(self.exchange, Exchange::Idle)
     }
@@ -100,7 +90,7 @@ impl HttpStream {
             return false;
         }
         poll_fn(|cx| {
-            self.poll_driver(cx);
+            poll_driver(&mut self.driver, cx);
             self.sender.poll_ready(cx).map(|result| result.is_ok())
         })
         .await
@@ -117,7 +107,7 @@ impl HttpStream {
     pub(super) async fn send_data(&mut self, body: &mut BodySender, data: Bytes) -> bool {
         let mut sending = pin!(body.send_data(data));
         poll_fn(|cx| {
-            self.poll_driver(cx);
+            poll_driver(&mut self.driver, cx);
             if let Exchange::Sent(response) = &mut self.exchange {
                 if let Poll::Ready(result) = response.as_mut().poll(cx) {
                     self.exchange = Exchange::Responded(Box::new(result));
@@ -132,9 +122,9 @@ impl HttpStream {
     /// Wait for the head of the response.
     ///
     /// If the request was not sent because the connection is closed, the error returns the request.
-    pub(super) async fn response(&mut self) -> Result<Parts, Box<TrySendError<Request<Body>>>> {
+    pub(super) async fn response(&mut self) -> Result<Parts, (Error, Option<Box<Request<Body>>>)> {
         let result = poll_fn(|cx| {
-            self.poll_driver(cx);
+            poll_driver(&mut self.driver, cx);
             match &mut self.exchange {
                 Exchange::Sent(response) => response.as_mut().poll(cx),
                 _ => match std::mem::replace(&mut self.exchange, Exchange::Idle) {
@@ -152,28 +142,26 @@ impl HttpStream {
                 self.exchange = Exchange::Receiving(body);
                 Ok(parts)
             }
-            Err(error) => {
+            Err(mut error) => {
                 self.exchange = Exchange::Idle;
                 self.driver = None;
-                Err(Box::new(error))
+                let request = error.take_message().map(Box::new);
+                Err((into_error(error.into_error()), request))
             }
         }
     }
 
     /// Get the next part of the response body, or `None` at the end.
-    pub(super) async fn data(&mut self) -> Result<Option<Bytes>, hyper::Error> {
+    pub(super) async fn data(&mut self) -> Result<Option<Bytes>, Error> {
+        let Exchange::Receiving(body) = &mut self.exchange else {
+            return Ok(None);
+        };
         let result = poll_fn(|cx| loop {
-            let Exchange::Receiving(body) = &mut self.exchange else {
-                return Poll::Ready(Ok(None));
-            };
-            let frame = match Pin::new(body).poll_frame(cx) {
+            let frame = match Pin::new(&mut *body).poll_frame(cx) {
                 Poll::Ready(frame) => frame,
                 Poll::Pending => {
-                    self.poll_driver(cx);
-                    let Exchange::Receiving(body) = &mut self.exchange else {
-                        return Poll::Ready(Ok(None));
-                    };
-                    ready!(Pin::new(body).poll_frame(cx))
+                    poll_driver(&mut self.driver, cx);
+                    ready!(Pin::new(&mut *body).poll_frame(cx))
                 }
             };
             match frame.transpose() {
@@ -199,13 +187,11 @@ impl HttpStream {
                 self.driver = None;
             }
         }
-        result
+        result.map_err(into_error)
     }
 
-    /// Discard the current exchange.
-    ///
-    /// Returns `false` if the connection is not usable for a new exchange, or if the response is
-    /// longer than `limit`.
+    /// Discard the current exchange. Returns `false` if the connection is not usable for a new
+    /// exchange, or if the response is longer than `limit`.
     pub(super) async fn drain(&mut self, limit: usize) -> bool {
         if matches!(self.exchange, Exchange::Sent(_) | Exchange::Responded(_))
             && self.response().await.is_err()
@@ -230,6 +216,15 @@ impl HttpStream {
     }
 }
 
+/// Run the I/O. `hyper` also reports an I/O error to the current exchange.
+fn poll_driver(driver: &mut Option<Connection<SocketIo, Body>>, cx: &mut Context<'_>) {
+    if let Some(connection) = driver {
+        if Pin::new(connection).poll(cx).is_ready() {
+            *driver = None;
+        }
+    }
+}
+
 fn keep_alive(headers: &HeaderMap) -> Option<Duration> {
     let value = headers.get("keep-alive").map(HeaderValue::to_str)?.ok()?;
     let seconds = value
@@ -238,7 +233,7 @@ fn keep_alive(headers: &HeaderMap) -> Option<Duration> {
     Some(Duration::from_secs(seconds.parse().ok()?).saturating_sub(KEEP_ALIVE_MARGIN))
 }
 
-pub(super) fn into_error(error: hyper::Error) -> Error {
+fn into_error(error: hyper::Error) -> Error {
     if error.is_parse() {
         return err_protocol!(
             "the server did not respond with HTTP ({error}); the port must be the HTTP port of \
@@ -269,18 +264,9 @@ impl hyper::rt::Read for SocketIo {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         let len = cmp::min(buf.remaining(), this.scratch.len());
-        loop {
-            match this.socket.try_read(&mut &mut this.scratch[..len]) {
-                Ok(read) => {
-                    buf.put_slice(&this.scratch[..read]);
-                    return Poll::Ready(Ok(()));
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    ready!(this.socket.poll_read_ready(cx))?;
-                }
-                Err(e) => return Poll::Ready(Err(e)),
-            }
-        }
+        let len = ready!(pin!(this.socket.read(&mut &mut this.scratch[..len])).poll(cx))?;
+        buf.put_slice(&this.scratch[..len]);
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -290,15 +276,7 @@ impl hyper::rt::Write for SocketIo {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        loop {
-            match this.socket.try_write(buf) {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    ready!(this.socket.poll_write_ready(cx))?;
-                }
-                result => return Poll::Ready(result),
-            }
-        }
+        pin!(self.get_mut().socket.write(buf)).poll(cx)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

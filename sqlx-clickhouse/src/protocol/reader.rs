@@ -5,9 +5,9 @@ use crate::protocol::type_parser::MAX_TYPE_DEPTH;
 use crate::type_info::{ClickHouseTypeInfo, TypeKind};
 use crate::value::ClickHouseValueRef;
 
+/// `Incomplete` has the minimum number of bytes that are missing at the end of the buffer.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ReadError {
-    /// The buffer ends before the value does. At least this many more bytes are necessary.
     #[error("unexpected end of data; at least {0} more bytes are necessary")]
     Incomplete(usize),
 
@@ -21,13 +21,11 @@ pub(crate) const JSON_ERROR: &str = "the server sends `JSON` values in a format 
     documentation, because it is too old or the user cannot change settings; use `toString()` or \
     `toJSONString()` in the query";
 
-/// The largest number of elements that have no data, such as `Tuple()`.
-///
-/// The size of the data limits the number of the other elements.
+/// The largest number of elements that have no data, such as `Tuple()`. The size of the data limits
+/// the number of the other elements.
 const MAX_EMPTY_ELEMENTS: usize = 1 << 20;
 
 /// Reads values in the `RowBinary` format.
-#[derive(Clone)]
 pub(crate) struct Reader<'r> {
     buf: &'r [u8],
     depth: usize,
@@ -186,9 +184,6 @@ impl<'r> Reader<'r> {
     }
 
     /// Read one value of type `ty`.
-    ///
-    /// The type of the result is the actual type of the value: never `Nullable`, and `Variant` or
-    /// `Dynamic` only for `NULL`.
     pub(crate) fn value(
         &mut self,
         ty: Cow<'r, ClickHouseTypeInfo>,
@@ -199,16 +194,26 @@ impl<'r> Reader<'r> {
         Reader::new(&start[..end]).resolve(ty)
     }
 
-    fn resolve(mut self, ty: Cow<'r, ClickHouseTypeInfo>) -> ReadResult<ClickHouseValueRef<'r>> {
+    /// Read a value of type `ty` that uses the full buffer.
+    ///
+    /// The type of the result is the actual type of the value: never `Nullable`, and `Variant` or
+    /// `Dynamic` only for `NULL`.
+    pub(crate) fn resolve(
+        mut self,
+        ty: Cow<'r, ClickHouseTypeInfo>,
+    ) -> ReadResult<ClickHouseValueRef<'r>> {
+        let inner = project(&ty, |ty| match ty.kind() {
+            TypeKind::Nullable(inner) => Some(inner),
+            _ => None,
+        });
+        if let Some(inner) = inner {
+            return match self.byte()? {
+                0 => self.resolve(inner),
+                _ => Ok(ClickHouseValueRef::null(inner)),
+            };
+        }
+
         let resolved = match ty.kind() {
-            TypeKind::Nullable(_) => {
-                let is_null = self.byte()? != 0;
-                let inner = project(ty, |ty| ty.non_null());
-                if is_null {
-                    return Ok(ClickHouseValueRef::null(inner));
-                }
-                inner
-            }
             TypeKind::Variant(types) => match self.variant(types)? {
                 None => return Ok(ClickHouseValueRef::null(ty)),
                 Some(variant) => Cow::Owned(variant.clone()),
@@ -231,12 +236,12 @@ impl<'r> Reader<'r> {
 
 /// Get a type that is a part of `ty`, without a clone if `ty` is borrowed.
 pub(crate) fn project<'r>(
-    ty: Cow<'r, ClickHouseTypeInfo>,
-    part: impl for<'t> FnOnce(&'t ClickHouseTypeInfo) -> &'t ClickHouseTypeInfo,
-) -> Cow<'r, ClickHouseTypeInfo> {
+    ty: &Cow<'r, ClickHouseTypeInfo>,
+    part: impl for<'t> FnOnce(&'t ClickHouseTypeInfo) -> Option<&'t ClickHouseTypeInfo>,
+) -> Option<Cow<'r, ClickHouseTypeInfo>> {
     match ty {
-        Cow::Borrowed(ty) => Cow::Borrowed(part(ty)),
-        Cow::Owned(ty) => Cow::Owned(part(&ty).clone()),
+        Cow::Borrowed(ty) => part(ty).map(Cow::Borrowed),
+        Cow::Owned(ty) => part(ty).cloned().map(Cow::Owned),
     }
 }
 
@@ -331,10 +336,9 @@ mod tests {
 
     #[test]
     fn limits_the_depth_of_dynamic_values() {
-        // Array(Dynamic) that contains itself.
-        let data = [0x1e, 0x2b, 0x20, 0x01].repeat(10_000);
+        let arrays_of_dynamic = [0x1e, 0x2b, 0x20, 0x01].repeat(10_000);
         assert!(matches!(
-            Reader::new(&data).skip(&ty("Dynamic")),
+            Reader::new(&arrays_of_dynamic).skip(&ty("Dynamic")),
             Err(ReadError::Invalid(_))
         ));
     }

@@ -13,7 +13,7 @@ use syn::{
 
 pub fn expand_derive_type(input: &DeriveInput) -> syn::Result<TokenStream> {
     let attrs = parse_container_attributes(&input.attrs)?;
-    match &input.data {
+    let mut tokens = match &input.data {
         // Newtype structs:
         // struct Foo(i32);
         // struct Foo { field: i32 };
@@ -50,7 +50,12 @@ pub fn expand_derive_type(input: &DeriveInput) -> syn::Result<TokenStream> {
             None => expand_derive_has_sql_type_strong_enum(input, variants),
         },
         Data::Union(_) => Err(syn::Error::new_spanned(input, "unions are not supported")),
+    }?;
+
+    if cfg!(feature = "clickhouse") {
+        tokens.extend(clickhouse::expand_has_array_type(input));
     }
+    Ok(tokens)
 }
 
 fn expand_derive_has_sql_type_transparent(
@@ -107,10 +112,6 @@ fn expand_derive_has_sql_type_transparent(
                     }
                 }
             ));
-        }
-
-        if cfg!(feature = "clickhouse") {
-            tokens.extend(clickhouse::expand_has_array_type(input));
         }
 
         return Ok(tokens);
@@ -179,10 +180,6 @@ fn expand_derive_has_sql_type_weak_enum(
         ));
     }
 
-    if cfg!(feature = "clickhouse") {
-        ts.extend(clickhouse::expand_has_array_type(input));
-    }
-
     Ok(ts)
 }
 
@@ -247,7 +244,6 @@ fn expand_derive_has_sql_type_strong_enum(
 
     if cfg!(feature = "clickhouse") {
         tts.extend(clickhouse::expand_strong_enum_type(input));
-        tts.extend(clickhouse::expand_has_array_type(input));
     }
 
     Ok(tts)
@@ -288,7 +284,6 @@ fn expand_derive_has_sql_type_struct(
 
     if cfg!(feature = "clickhouse") {
         tts.extend(clickhouse::expand_struct_type(input, &attributes, fields)?);
-        tts.extend(clickhouse::expand_has_array_type(input));
     }
 
     Ok(tts)

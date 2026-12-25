@@ -7,7 +7,7 @@ use bytes::{Bytes, BytesMut};
 use memchr::memmem;
 use sqlx_core::HashMap;
 
-use super::http::{self, HttpStream};
+use super::http::HttpStream;
 use crate::column::Columns;
 use crate::error::Error;
 use crate::protocol::reader::{ReadError, ReadResult, Reader, JSON_ERROR};
@@ -23,17 +23,16 @@ const LARGE_VALUE_LEN: usize = 1024 * 1024;
 
 const EXCEPTION: &str = "__exception__\r\n";
 
-/// Finds the text of an exception that occurs after the server sent the status of the response.
-///
-/// The server appends the text to the data and then closes the connection. New versions add a
-/// random tag, which they also send in a header.
+/// Finds the text of an exception that occurs after the server sent the status of the response. The
+/// server appends the text to the data and then closes the connection. New versions add a random
+/// tag, which they also send in a header.
 struct ExceptionMarker {
     text: Vec<u8>,
     tag: Option<String>,
 }
 
+/// The start of a marker, or the length of the data before the possible start of one.
 enum Scan {
-    /// The data has no marker. The last bytes can be the start of one.
     Data(usize),
     Marker(usize),
 }
@@ -66,6 +65,7 @@ impl ExceptionMarker {
         Scan::Data(data.len() - partial)
     }
 
+    /// Get the exception. Its text ends with the length, the tag and the marker.
     fn error(&self, data: &[u8]) -> Option<Error> {
         let Scan::Marker(index) = self.scan(data) else {
             return None;
@@ -73,7 +73,6 @@ impl ExceptionMarker {
         let text = String::from_utf8_lossy(&data[index..]);
         let mut message = &text[text.find("Code: ").unwrap_or(0)..];
         if let Some(tag) = &self.tag {
-            // The message ends with its length, the tag and the marker.
             if let Some((rest, _)) = message.rsplit_once(&format!(" {tag}\r\n")) {
                 message = rest.rsplit_once('\n').map_or(rest, |(message, _)| message);
             }
@@ -83,10 +82,11 @@ impl ExceptionMarker {
 }
 
 /// The body of a response, without the text of an exception.
+///
+/// The first `visible` bytes of `buf` are not a part of an exception.
 pub(crate) struct BodyReader {
     marker: ExceptionMarker,
     buf: BytesMut,
-    /// The length of the data in `buf` that is not a part of an exception.
     visible: usize,
     at_end: bool,
 }
@@ -128,7 +128,7 @@ impl BodyReader {
                     return Err(self
                         .marker
                         .error(&self.buf[self.visible..])
-                        .unwrap_or_else(|| http::into_error(error)));
+                        .unwrap_or(error));
                 }
             }
         }
@@ -184,6 +184,8 @@ impl BodyReader {
 }
 
 /// Reads the rows of a body in the `RowBinaryWithNamesAndTypes` format.
+///
+/// `ends` has the end of each complete column of a row that needs more data.
 pub(super) struct RowReader {
     body: BodyReader,
     pub(super) columns: Columns,
@@ -244,7 +246,6 @@ impl RowReader {
             ends,
         } = self;
 
-        // Keeps the columns that are complete when the row needs more data.
         let read_row = |data: &[u8]| {
             for column in &columns.columns[ends.len()..] {
                 let mut reader = Reader::new(&data[ends.last().copied().unwrap_or(0)..]);
@@ -272,6 +273,8 @@ impl RowReader {
     }
 }
 
+/// Read the names and the types of the columns. The name of an expression contains the text of its
+/// constants, which can be any bytes.
 fn read_header(
     data: &[u8],
     known_types: &mut HashMap<String, ClickHouseTypeInfo>,
@@ -281,7 +284,6 @@ fn read_header(
 
     let mut names = Vec::new();
     for _ in 0..count {
-        // The name of an expression contains the text of its constants, which can be any bytes.
         names.push(String::from_utf8_lossy(reader.bytes()?).into_owned());
     }
 

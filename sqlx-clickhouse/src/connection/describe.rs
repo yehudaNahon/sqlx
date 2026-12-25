@@ -37,6 +37,8 @@ impl ClickHouseConnection {
         })
     }
 
+    /// Get the columns of a result. The driver runs a `Metadata` statement for this, because it is
+    /// fast and does not change data.
     async fn describe_statement(&mut self, statement: &str) -> Result<Columns, Error> {
         match sql::kind(statement) {
             StatementKind::Select => {
@@ -45,7 +47,6 @@ impl ClickHouseConnection {
                     columns.into_iter().map(|column| (column.name, column.ty)),
                 ))
             }
-            // These statements are fast and do not change data.
             StatementKind::Metadata => {
                 let query = Query::new(statement, StatementKind::Metadata);
                 let response = self.inner.execute(query).await?;
@@ -56,7 +57,7 @@ impl ClickHouseConnection {
                 self.check(&format!("EXPLAIN PIPELINE {}", sql::before_data(statement)))
                     .await
             }
-            StatementKind::Session | StatementKind::Other => {
+            StatementKind::Session | StatementKind::Access | StatementKind::Other => {
                 self.check(&format!("EXPLAIN AST {statement}")).await
             }
         }
@@ -80,7 +81,7 @@ impl ClickHouseConnection {
                 Ok(TableColumn {
                     name: row.try_get("name")?,
                     ty: row.try_get::<&str, _>("type")?.parse()?,
-                    default_kind: row.try_get("default_type")?,
+                    accepts_data: matches!(row.try_get("default_type")?, "" | "DEFAULT"),
                 })
             })
             .try_collect()
@@ -101,7 +102,7 @@ impl ClickHouseConnection {
                 Ok(TableColumn {
                     name: column.name,
                     ty: column.ty.parse()?,
-                    default_kind: String::new(),
+                    accepts_data: true,
                 })
             })
             .collect()
@@ -128,9 +129,9 @@ struct PlanColumn {
     ty: String,
 }
 
+/// A column that the server calculates, such as a `MATERIALIZED` column, does not accept data.
 pub(crate) struct TableColumn {
     pub(crate) name: String,
     pub(crate) ty: ClickHouseTypeInfo,
-    /// The kind of the default expression, such as `MATERIALIZED`, or an empty string.
-    pub(crate) default_kind: String,
+    pub(crate) accepts_data: bool,
 }

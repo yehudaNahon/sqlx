@@ -12,7 +12,7 @@ use crate::error::Error;
 use crate::executor::{Execute, Executor};
 use crate::logger::{InstrumentedStream, QueryLogger};
 use crate::protocol::bind::{bind, BoundStatement};
-use crate::protocol::sql;
+use crate::protocol::sql::{self, StatementKind};
 use crate::{
     ClickHouse, ClickHouseArguments, ClickHouseConnection, ClickHouseQueryResult, ClickHouseRow,
     ClickHouseStatement, ClickHouseTypeInfo,
@@ -32,8 +32,7 @@ impl ClickHouseConnection {
         let span = logger.span();
 
         let stream = try_stream! {
-            let sql = logger.sql().clone();
-            let sql = sql.as_str();
+            let sql = logger.sql().as_str();
 
             let queries: Vec<_> = match arguments? {
                 Some(arguments) => {
@@ -50,7 +49,7 @@ impl ClickHouseConnection {
             };
 
             for query in queries {
-                let changes_permissions = query.changes_permissions();
+                let kind = query.kind;
                 let response = self.inner.execute(query).await?;
                 if let Some(mut rows) = self.inner.rows(&response).await? {
                     while let Some(row) = self.inner.next_row(&mut rows).await? {
@@ -59,8 +58,8 @@ impl ClickHouseConnection {
                     }
                 }
 
-                if changes_permissions {
-                    self.inner.identify_server_again().await?;
+                if kind == StatementKind::Access {
+                    self.inner.identify_server().await?;
                 }
 
                 logger.increase_rows_affected(response.result.rows_affected);

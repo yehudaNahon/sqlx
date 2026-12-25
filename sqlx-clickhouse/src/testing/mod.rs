@@ -70,6 +70,7 @@ impl TestSupport for ClickHouse {
     }
 }
 
+/// The pools are small, because the server limits the number of queries that run at the same time.
 async fn test_context(args: &TestArgs) -> Result<TestContext<ClickHouse>, Error> {
     let url = dotenvy::var("DATABASE_URL").expect("DATABASE_URL must be set");
     let master_opts =
@@ -77,8 +78,6 @@ async fn test_context(args: &TestArgs) -> Result<TestContext<ClickHouse>, Error>
 
     let master_pool = MASTER_POOL.get_or_init(|| {
         PoolOptions::new()
-            // ClickHouse runs a maximum of 100 `SELECT` queries at the same time by default in
-            // older versions.
             .max_connections(20)
             // Immediately close master connections. Tokio's I/O streams don't like hopping runtimes.
             .after_release(|_conn, _| Box::pin(async move { Ok(false) }))
@@ -101,14 +100,11 @@ async fn test_context(args: &TestArgs) -> Result<TestContext<ClickHouse>, Error>
     let db_name = ClickHouse::db_name(args);
     drop_database(&mut conn, &db_name).await?;
 
-    // The comment identifies the database for `cleanup_test_dbs()`.
     let comment = comment_prefix(&mut conn).await? + args.test_path;
-    let mut comment_literal = Vec::new();
-    sql::write_string_literal(comment.as_bytes(), &mut comment_literal);
     conn.execute(AssertSqlSafe(format!(
         "CREATE DATABASE {} COMMENT {}",
         sql::quote_identifier(&db_name),
-        String::from_utf8_lossy(&comment_literal),
+        sql::quote_literal(&comment),
     )))
     .await?;
 
@@ -133,6 +129,7 @@ async fn test_context(args: &TestArgs) -> Result<TestContext<ClickHouse>, Error>
 }
 
 /// Get the start of the comment of all test databases that belong to the master database.
+/// `cleanup_test_dbs()` uses it to identify them.
 async fn comment_prefix(conn: &mut ClickHouseConnection) -> Result<String, Error> {
     let master: String = query_scalar("SELECT currentDatabase()")
         .fetch_one(conn)

@@ -5,12 +5,9 @@ use crate::decode::Decode;
 use crate::encode::{Encode, IsNull};
 use crate::error::BoxDynError;
 use crate::protocol::value::{DecimalText, Value};
-use crate::type_info::TypeKind;
+use crate::type_info::{TypeKind, MAX_DECIMAL_PRECISION};
 use crate::types::{ClickHouseHasArrayType, Type};
 use crate::{ClickHouse, ClickHouseArgumentBuffer, ClickHouseTypeInfo, ClickHouseValueRef};
-
-/// The precision of `Decimal512`, the widest decimal of ClickHouse.
-const MAX_PRECISION: i64 = 153;
 
 impl ClickHouseHasArrayType for BigDecimal {}
 
@@ -32,7 +29,7 @@ impl Encode<'_, ClickHouse> for BigDecimal {
     fn encode_by_ref(&self, buf: &mut ClickHouseArgumentBuffer) -> Result<IsNull, BoxDynError> {
         let normalized = self.normalized();
         let (_, scale) = normalized.as_bigint_and_exponent();
-        if !(-MAX_PRECISION..=MAX_PRECISION).contains(&scale) {
+        if scale.unsigned_abs() > MAX_DECIMAL_PRECISION.into() {
             return Err("the number is out of range for a ClickHouse `Decimal`".into());
         }
         let scale = u32::try_from(scale).unwrap_or(0);

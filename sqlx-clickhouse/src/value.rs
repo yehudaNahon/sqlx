@@ -6,6 +6,7 @@ use bytes::Bytes;
 
 use crate::error::{BoxDynError, UnexpectedNullError};
 use crate::protocol::reader::{project, Reader};
+use crate::protocol::value::{nanos_per_tick, NANOS_PER_SECOND};
 use crate::type_info::TypeKind;
 use crate::{ClickHouse, ClickHouseTypeInfo};
 
@@ -97,6 +98,39 @@ impl<'r> ClickHouseValueRef<'r> {
         }
     }
 
+    /// Get the number of days since the Unix epoch.
+    pub(crate) fn days(&self) -> Result<i32, BoxDynError> {
+        match self.kind() {
+            TypeKind::Date => Ok(u16::from_le_bytes(self.fixed()?).into()),
+            TypeKind::Date32 => Ok(i32::from_le_bytes(self.fixed()?)),
+            _ => Err(self.mismatch("a date")),
+        }
+    }
+
+    /// Get the number of nanoseconds since the Unix epoch.
+    pub(crate) fn timestamp_nanos(&self) -> Result<i128, BoxDynError> {
+        match self.kind() {
+            TypeKind::DateTime { .. } => {
+                Ok(i128::from(u32::from_le_bytes(self.fixed()?)) * NANOS_PER_SECOND)
+            }
+            TypeKind::DateTime64 { precision, .. } => {
+                Ok(i128::from(i64::from_le_bytes(self.fixed()?)) * nanos_per_tick(*precision))
+            }
+            _ => Err(self.mismatch("a timestamp")),
+        }
+    }
+
+    /// Get the number of nanoseconds of a duration.
+    pub(crate) fn time_nanos(&self) -> Result<i128, BoxDynError> {
+        match self.kind() {
+            TypeKind::Time => Ok(i128::from(i32::from_le_bytes(self.fixed()?)) * NANOS_PER_SECOND),
+            TypeKind::Time64 { precision } => {
+                Ok(i128::from(i64::from_le_bytes(self.fixed()?)) * nanos_per_tick(*precision))
+            }
+            _ => Err(self.mismatch("a time")),
+        }
+    }
+
     pub(crate) fn fixed<const N: usize>(&self) -> Result<[u8; N], BoxDynError> {
         let bytes = self.as_bytes()?;
         bytes
@@ -110,17 +144,18 @@ impl<'r> ClickHouseValueRef<'r> {
 
     /// Get the elements of an array. A map has the format of an array of tuples.
     pub(crate) fn elements(&self) -> Result<Elements<'r, 1>, BoxDynError> {
-        let ty = match self.kind() {
-            TypeKind::Array(_) => project(self.type_info.clone(), |ty| match ty.kind() {
-                TypeKind::Array(element) => element,
-                _ => ty,
+        let element = match self.kind() {
+            TypeKind::Map(key, value) => Some(Cow::Owned(ClickHouseTypeInfo::tuple([
+                key.clone(),
+                value.clone(),
+            ]))),
+            _ => project(&self.type_info, |ty| match ty.kind() {
+                TypeKind::Array(element) => Some(element),
+                _ => None,
             }),
-            TypeKind::Map(key, value) => {
-                Cow::Owned(TypeKind::Tuple(vec![(None, key.clone()), (None, value.clone())]).into())
-            }
-            _ => return Err(self.mismatch("an array")),
         };
-        Elements::new(self.as_bytes()?, [ty])
+        let element = element.ok_or_else(|| self.mismatch("an array"))?;
+        Elements::new(self.as_bytes()?, [element])
     }
 
     /// Get the entries of a map, or of an array of tuples with two fields.
@@ -138,15 +173,11 @@ impl<'r> ClickHouseValueRef<'r> {
                 _ => None,
             }
         }
-        if parts(&self.type_info).is_none() {
-            return Err(self.mismatch("a map"));
-        }
         let part = |index: usize| {
-            project(self.type_info.clone(), |ty| {
-                parts(ty).map_or(ty, |parts| parts[index])
-            })
+            project(&self.type_info, |ty| parts(ty).map(|parts| parts[index]))
+                .ok_or_else(|| self.mismatch("a map"))
         };
-        Elements::new(self.as_bytes()?, [part(0), part(1)])
+        Elements::new(self.as_bytes()?, [part(0)?, part(1)?])
     }
 
     /// Get the fields of a tuple.
@@ -156,13 +187,13 @@ impl<'r> ClickHouseValueRef<'r> {
         };
         let mut reader = Reader::new(self.as_bytes()?);
         (0..fields.len())
-            .map(|index| {
-                let ty = project(self.type_info.clone(), |ty| match ty.kind() {
-                    TypeKind::Tuple(fields) => &fields[index].1,
-                    _ => ty,
-                });
-                Ok(reader.value(ty)?)
+            .filter_map(|index| {
+                project(&self.type_info, |ty| match ty.kind() {
+                    TypeKind::Tuple(fields) => Some(&fields[index].1),
+                    _ => None,
+                })
             })
+            .map(|ty| Ok(reader.value(ty)?))
             .collect()
     }
 }
@@ -210,8 +241,9 @@ impl<'r, const N: usize> Iterator for Elements<'r, N> {
         Some(Ok(values))
     }
 
+    /// The size of the data limits the lower bound, so that a malformed length does not cause a large
+    /// allocation.
     fn size_hint(&self) -> (usize, Option<usize>) {
-        // A malformed length must not cause a large allocation.
         (cmp::min(self.len, self.reader.remaining()), Some(self.len))
     }
 }

@@ -146,7 +146,6 @@ impl ClickHousePoolExt for Pool<ClickHouse> {
 #[must_use = "the server does not insert the data if `.finish()` is not called"]
 pub struct ClickHouseCopyIn<C: DerefMut<Target = ClickHouseConnection>> {
     conn: C,
-    /// `None` if the statement failed, or if the caller dropped the future of `send()`.
     body: Option<UploadBody>,
 }
 
@@ -251,6 +250,7 @@ pub struct ClickHouseBulkInsert<C: DerefMut<Target = ClickHouseConnection>> {
 }
 
 impl<C: DerefMut<Target = ClickHouseConnection>> ClickHouseBulkInsert<C> {
+    /// Start the statement. An asynchronous insert would collect the rows in the memory of the server.
     async fn begin(mut conn: C, table: &str, columns: &[&str]) -> Result<Self> {
         let table = sql::quote_table_name(table);
         let known = conn.describe_table(&table).await?;
@@ -258,7 +258,7 @@ impl<C: DerefMut<Target = ClickHouseConnection>> ClickHouseBulkInsert<C> {
         let columns: Vec<_> = if columns.is_empty() {
             known
                 .into_iter()
-                .filter(|column| matches!(&*column.default_kind, "" | "DEFAULT"))
+                .filter(|column| column.accepts_data)
                 .map(|column| (column.name, column.ty))
                 .collect()
         } else {
@@ -282,7 +282,6 @@ impl<C: DerefMut<Target = ClickHouseConnection>> ClickHouseBulkInsert<C> {
             "INSERT INTO {table} ({}) FORMAT RowBinary",
             names.join(", ")
         );
-        // The server must not collect the rows in memory for an asynchronous insert.
         let query = Query::new(statement, StatementKind::Insert).setting("async_insert", 0);
 
         Ok(Self {
@@ -363,7 +362,8 @@ pub struct ClickHouseRowWriter<'a> {
 impl ClickHouseRowWriter<'_> {
     /// Add the value of the next column.
     ///
-    /// [`push_row()`][ClickHouseBulkInsert::push_row] returns the first error that occurs.
+    /// [`push_row()`][ClickHouseBulkInsert::push_row] returns the first error that occurs. It also
+    /// reports an incorrect number of values.
     pub fn push_bind<'t, T>(&mut self, value: T) -> &mut Self
     where
         T: Encode<'t, ClickHouse> + Type<ClickHouse>,
@@ -373,7 +373,6 @@ impl ClickHouseRowWriter<'_> {
         if self.error.is_some() {
             return self;
         }
-        // `push_row()` reports the incorrect number of values.
         if let Some((name, ty)) = self.columns.get(index) {
             let result = ClickHouseArgumentBuffer::encode(value)
                 .and_then(|value: Value| Ok(value.write_binary(ty, self.buf)?));
@@ -393,7 +392,7 @@ where
 {
     let query = Query::new(statement, sql::kind(statement));
     let response = conn.inner.execute(query).await?;
-    let mut body = conn.inner.body(&response);
+    let mut body = response.body();
 
     let stream: TryAsyncStream<'c, Bytes> = try_stream! {
         while let Some(chunk) = conn.inner.next_chunk(&mut body).await? {

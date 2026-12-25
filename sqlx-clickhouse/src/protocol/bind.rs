@@ -3,35 +3,29 @@ use std::ops::Range;
 
 use crate::arguments::{Argument, ClickHouseArguments};
 use crate::error::Error;
-use crate::protocol::sql::{self, StatementKind, Token};
+use crate::protocol::sql::{self, Token};
 use crate::protocol::value::{
     conversions, lower_precision, with_utc, without_maps, TextFormat, Value,
 };
 use crate::type_info::{ClickHouseTypeInfo, TypeKind};
 
-/// The longest form field to send.
-///
-/// The server rejects fields that are longer than `http_max_field_value_size`, which is 128 KiB by
-/// default. A query cannot change that limit.
+/// The longest form field to send. The server rejects fields that are longer than
+/// `http_max_field_value_size`, which is 128 KiB by default. A query cannot change that limit.
 const MAX_FIELD_LEN: usize = 100 * 1024;
 
-/// The largest number of query parameters to send.
-///
-/// The server rejects forms with more fields than `http_max_fields`, which is 1000 by default. A
-/// query cannot change that limit.
+/// The largest number of query parameters to send. The server rejects forms with more fields than
+/// `http_max_fields`, which is 1000 by default. A query cannot change that limit.
 const MAX_PARAMETERS: usize = 900;
 
 /// A statement together with its arguments, in the form that the server accepts.
 #[derive(Debug, PartialEq)]
 pub(crate) struct BoundStatement {
     pub(crate) sql: Vec<u8>,
-    /// The names and the values of the query parameters.
     pub(crate) parameters: Vec<(String, Vec<u8>)>,
 }
 
 enum Segment<'a> {
     Text(Range<usize>),
-    Literal(&'static str),
     Argument {
         index: usize,
         declared: Option<(&'a str, ClickHouseTypeInfo)>,
@@ -50,23 +44,34 @@ pub(crate) fn bind(
     let segments = parse(sql, &arguments.values)?;
     check(&segments, &arguments.values)?;
 
-    if arguments.values.len() <= MAX_PARAMETERS {
-        let bound = render_parameters(sql, &segments, &arguments.values, floats_as_strings);
-        let is_too_long = |field: &[u8]| field.len() > MAX_FIELD_LEN;
-        let must_inline = !bound.parameters.is_empty()
-            && (is_too_long(&bound.sql) || bound.parameters.iter().any(|(_, v)| is_too_long(v)));
-        if !must_inline {
+    let render = |as_literals| {
+        render(
+            sql,
+            &segments,
+            &arguments.values,
+            floats_as_strings,
+            as_literals,
+        )
+    };
+    let is_too_long = |field: &[u8]| field.len() > MAX_FIELD_LEN;
+    let must_inline = arguments.values.len() > MAX_PARAMETERS
+        || arguments
+            .values
+            .iter()
+            .any(|argument| matches!(&argument.value, Value::Bytes(bytes) if is_too_long(bytes)));
+    if !must_inline {
+        let bound = render(false);
+        let fits =
+            !is_too_long(&bound.sql) && !bound.parameters.iter().any(|(_, v)| is_too_long(v));
+        if fits || bound.parameters.is_empty() {
             return Ok(bound);
         }
     }
-    Ok(render_literals(
-        sql,
-        &segments,
-        &arguments.values,
-        floats_as_strings,
-    ))
+    Ok(render(true))
 }
 
+/// Find the argument of each placeholder. If there are too few arguments, the search continues, to
+/// report the number of placeholders.
 fn parse<'a>(sql: &'a str, arguments: &[Argument]) -> Result<Vec<Segment<'a>>, Error> {
     let mut named: HashMap<&str, usize> = arguments
         .iter()
@@ -82,32 +87,21 @@ fn parse<'a>(sql: &'a str, arguments: &[Argument]) -> Result<Vec<Segment<'a>>, E
         .collect();
     let mut positions = 0;
 
-    let is_insert = sql::kind(sql) == StatementKind::Insert;
     let mut in_values = false;
-    let mut depth = 0usize;
     let mut segments = Vec::new();
     let mut text_start = 0;
 
     for (range, token) in sql::tokens(sql) {
         let declared = match token {
-            Token::Open => {
-                depth += 1;
-                continue;
-            }
-            Token::Close => {
-                depth = depth.saturating_sub(1);
-                continue;
-            }
             Token::EscapedPlaceholder => {
-                segments.push(Segment::Text(text_start..range.start));
-                segments.push(Segment::Literal("?"));
+                segments.push(Segment::Text(text_start..range.start + 1));
                 text_start = range.end;
                 continue;
             }
             Token::Placeholder => None,
             Token::Parameter { name, ty } => Some((name, ty)),
             _ => {
-                in_values |= is_insert && depth == 0 && token == Token::Values;
+                in_values |= token == Token::Values;
                 continue;
             }
         };
@@ -118,7 +112,6 @@ fn parse<'a>(sql: &'a str, arguments: &[Argument]) -> Result<Vec<Segment<'a>>, E
             None => {
                 let next = positional.get(positions).copied();
                 positions += 1;
-                // The lookup continues after the last argument, to report the correct count.
                 let index = next.unwrap_or(arguments.len());
                 if let Some((name, _)) = declared {
                     named.insert(name, index);
@@ -194,71 +187,84 @@ fn argument_type(argument: &Argument, in_values: bool) -> ClickHouseTypeInfo {
     }
 }
 
-fn render_parameters(
+/// Write the statement with an operand for each placeholder, and the conversions of the operand.
+///
+/// The parser of `VALUES` stores the text of a bare placeholder in a `Dynamic` column. It evaluates
+/// a function call, but only a constant one if there are many rows.
+fn render(
     sql: &str,
     segments: &[Segment<'_>],
     arguments: &[Argument],
     floats_as_strings: bool,
+    as_literals: bool,
 ) -> BoundStatement {
-    let mut bound = BoundStatement {
-        sql: Vec::with_capacity(sql.len()),
-        parameters: Vec::new(),
-    };
+    let mut out = Vec::with_capacity(sql.len());
+    let mut parameters = Vec::new();
+    let mut is_sent = vec![false; arguments.len()];
 
     for segment in segments {
-        match segment {
-            Segment::Text(range) => bound.sql.extend_from_slice(sql[range.clone()].as_bytes()),
-            Segment::Literal(text) => bound.sql.extend_from_slice(text.as_bytes()),
+        let (index, declared, in_values) = match segment {
+            Segment::Text(range) => {
+                out.extend_from_slice(sql[range.clone()].as_bytes());
+                continue;
+            }
             Segment::Argument {
                 index,
                 declared,
                 in_values,
-            } => {
-                let argument = &arguments[*index];
-                let (name, ty) = match declared {
-                    Some((name, ty)) => ((*name).to_owned(), ty.clone()),
-                    None => (
-                        format!("_sqlx_{}", index + 1),
-                        argument_type(argument, *in_values),
-                    ),
-                };
-                let types = conversions(&ty, &argument.value, floats_as_strings);
-                write_expression(&mut bound.sql, &types, *in_values, |out, ty| {
-                    out.extend_from_slice(format!("{{{name}:{ty}}}").as_bytes());
-                });
-                if !bound.parameters.iter().any(|(known, _)| *known == name) {
-                    let text = parameter_text(&argument.value, &types[0]);
-                    bound.parameters.push((name, text));
-                }
+            } => (*index, declared, *in_values),
+        };
+
+        let argument = &arguments[index];
+        let ty = match declared {
+            Some((_, ty)) => ty.clone(),
+            None => argument_type(argument, in_values),
+        };
+        let types = conversions(&ty, &argument.value, floats_as_strings);
+        let casts = match &types[..] {
+            [_] if in_values => &types[..],
+            _ => &types[1..],
+        };
+        write_casts(&mut out, casts, |out| {
+            let ty = &types[0];
+            if as_literals {
+                return write_literal(&argument.value, ty, out);
             }
-        }
+            let name = match declared {
+                Some((name, _)) => (*name).to_owned(),
+                None => format!("_sqlx_{}", index + 1),
+            };
+            out.extend_from_slice(format!("{{{name}:{ty}}}").as_bytes());
+            if !std::mem::replace(&mut is_sent[index], true) {
+                parameters.push((name, parameter_text(&argument.value, ty)));
+            }
+        });
     }
-    bound
+    BoundStatement {
+        sql: out,
+        parameters,
+    }
 }
 
-/// Write an expression that converts the operand from the first of `types` to the last.
-///
-/// The parser of `VALUES` stores the text of a bare placeholder in a `Dynamic` column. It evaluates
-/// a function call, but only a constant one if there are many rows.
-fn write_expression(
+/// Write `CAST(CAST(<operand>,'<first type>'),'<second type>')`.
+fn write_casts(
     out: &mut Vec<u8>,
     types: &[ClickHouseTypeInfo],
-    in_values: bool,
-    operand: impl FnOnce(&mut Vec<u8>, &ClickHouseTypeInfo),
+    operand: impl FnOnce(&mut Vec<u8>),
 ) {
-    let casts = match types {
-        [ty] if in_values => std::slice::from_ref(ty),
-        _ => &types[1..],
-    };
-    for _ in casts {
+    for _ in types {
         out.extend_from_slice(b"CAST(");
     }
-    operand(out, &types[0]);
-    for ty in casts {
-        write_cast_type(out, ty);
+    operand(out);
+    for ty in types {
+        out.push(b',');
+        sql::write_string_literal(ty.to_string().as_bytes(), out);
+        out.push(b')');
     }
 }
 
+/// Write the text of a query parameter. The strings inside a composite value already have quotes
+/// and escapes.
 fn parameter_text(value: &Value, ty: &ClickHouseTypeInfo) -> Vec<u8> {
     if *value == Value::Null {
         return b"\\N".to_vec();
@@ -266,48 +272,13 @@ fn parameter_text(value: &Value, ty: &ClickHouseTypeInfo) -> Vec<u8> {
     let mut text = Vec::new();
     value.write_text(ty, TextFormat::Parameter, &mut text);
     match ty.kind() {
-        // The strings inside these types have quotes and escapes.
         TypeKind::Array(_) | TypeKind::Map(..) | TypeKind::Tuple(_) => text,
         _ => sql::escape_parameter(&text),
     }
 }
 
-fn render_literals(
-    sql: &str,
-    segments: &[Segment<'_>],
-    arguments: &[Argument],
-    floats_as_strings: bool,
-) -> BoundStatement {
-    let mut out = Vec::with_capacity(sql.len());
-
-    for segment in segments {
-        match segment {
-            Segment::Text(range) => out.extend_from_slice(sql[range.clone()].as_bytes()),
-            Segment::Literal(text) => out.extend_from_slice(text.as_bytes()),
-            Segment::Argument {
-                index,
-                declared,
-                in_values,
-            } => {
-                let argument = &arguments[*index];
-                let ty = match declared {
-                    Some((_, ty)) => ty.clone(),
-                    None => argument_type(argument, *in_values),
-                };
-                let types = conversions(&ty, &argument.value, floats_as_strings);
-                write_expression(&mut out, &types, *in_values, |out, ty| {
-                    write_literal(&argument.value, ty, out);
-                });
-            }
-        }
-    }
-
-    BoundStatement {
-        sql: out,
-        parameters: Vec::new(),
-    }
-}
-
+/// Write a constant expression. A timestamp has the time zone UTC first, because its text depends on
+/// the time zone and `CAST` does not accept a negative number.
 fn write_literal(value: &Value, ty: &ClickHouseTypeInfo, out: &mut Vec<u8>) {
     let is_identifier = *ty.kind() == TypeKind::Opaque && ty.to_string() == "Identifier";
     match value {
@@ -318,38 +289,23 @@ fn write_literal(value: &Value, ty: &ClickHouseTypeInfo, out: &mut Vec<u8>) {
         Value::Bytes(text) if *ty.kind() == TypeKind::String => {
             sql::write_string_literal(text, out)
         }
-        Value::Null => write_cast(out, ty, |out| out.extend_from_slice(b"NULL")),
+        Value::Null => write_casts(out, std::slice::from_ref(ty), |out| {
+            out.extend_from_slice(b"NULL")
+        }),
         _ => {
-            // `CAST` does not accept a negative number for a timestamp. The text of a date depends on
-            // the time zone.
             let utc = with_utc(ty, &[value]);
             let mut text = Vec::new();
             value.write_text(&utc, TextFormat::Cast, &mut text);
 
-            let intermediate = without_maps(&utc);
-            if intermediate == *ty {
-                write_cast(out, ty, |out| sql::write_string_literal(&text, out));
+            let types = [without_maps(&utc), ty.clone()];
+            let casts = if types[0] == types[1] {
+                &types[1..]
             } else {
-                write_cast(out, ty, |out| {
-                    write_cast(out, &intermediate, |out| {
-                        sql::write_string_literal(&text, out)
-                    })
-                });
-            }
+                &types[..]
+            };
+            write_casts(out, casts, |out| sql::write_string_literal(&text, out));
         }
     }
-}
-
-fn write_cast(out: &mut Vec<u8>, ty: &ClickHouseTypeInfo, operand: impl FnOnce(&mut Vec<u8>)) {
-    out.extend_from_slice(b"CAST(");
-    operand(out);
-    write_cast_type(out, ty);
-}
-
-fn write_cast_type(out: &mut Vec<u8>, ty: &ClickHouseTypeInfo) {
-    out.push(b',');
-    sql::write_string_literal(ty.to_string().as_bytes(), out);
-    out.push(b')');
 }
 
 /// Replace the placeholders of `sql` by example values, to let the server analyze the statement.
@@ -385,12 +341,7 @@ pub(crate) fn with_example_values(sql: &str, types: &[ClickHouseTypeInfo]) -> St
 }
 
 fn default_value(ty: &str) -> String {
-    let mut literal = Vec::new();
-    sql::write_string_literal(ty.as_bytes(), &mut literal);
-    format!(
-        "defaultValueOfTypeName({})",
-        String::from_utf8_lossy(&literal)
-    )
+    format!("defaultValueOfTypeName({})", sql::quote_literal(ty))
 }
 
 /// Get the types of the parameters, or their number if a type is not in the query.

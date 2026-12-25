@@ -27,10 +27,10 @@ impl Encode<'_, ClickHouse> for Uuid {
     }
 }
 
+/// The format has two little-endian integers, and the first has the upper 64 bits.
 impl Decode<'_, ClickHouse> for Uuid {
     fn decode(value: ClickHouseValueRef<'_>) -> Result<Self, BoxDynError> {
         match value.kind() {
-            // The format has two little-endian integers, and the first has the upper 64 bits.
             TypeKind::Uuid => Ok(Uuid::from_u128(
                 u128::from_le_bytes(value.fixed()?).rotate_right(64),
             )),

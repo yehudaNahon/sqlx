@@ -1,82 +1,55 @@
-//! Conversions between decimal text and little-endian integers of up to 512 bits.
+//! Conversions of two's complement little-endian integers of up to 512 bits.
 
-const LIMBS: usize = 16;
+use std::cmp;
 
-/// Parse decimal digits into a two's complement little-endian integer of `width` bytes.
-///
-/// Returns `None` if the value is out of range.
-pub(crate) fn parse_le(digits: &str, signed: bool, width: usize) -> Option<Vec<u8>> {
-    let (negative, digits) = match digits.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, digits),
+use num_bigint::{BigInt, BigUint, Sign};
+
+/// Write an integer with a width of `width` bytes. Returns `None` if the value is out of range.
+pub(crate) fn write_le(
+    out: &mut Vec<u8>,
+    value: &[u8],
+    is_negative: bool,
+    signed: bool,
+    width: usize,
+) -> Option<()> {
+    let fill = if is_negative { 0xff } else { 0 };
+    let (kept, dropped) = value.split_at(cmp::min(value.len(), width));
+    out.extend_from_slice(kept);
+    out.resize(out.len() + width - kept.len(), fill);
+
+    let has_sign_bit = out.last().is_some_and(|byte| byte & 0x80 != 0);
+    let has_valid_sign = if signed {
+        has_sign_bit == is_negative
+    } else {
+        !is_negative
     };
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-
-    let mut limbs = [0u32; LIMBS];
-    for digit in digits.bytes() {
-        let mut carry = u64::from(digit - b'0');
-        for limb in &mut limbs {
-            let value = u64::from(*limb) * 10 + carry;
-            *limb = low_u32(value);
-            carry = value >> 32;
-        }
-        if carry != 0 {
-            return None;
-        }
-    }
-
-    let mut bytes: Vec<u8> = limbs.iter().flat_map(|limb| limb.to_le_bytes()).collect();
-    if bytes[width..].iter().any(|b| *b != 0) {
-        return None;
-    }
-    bytes.truncate(width);
-
-    if negative {
-        negate(&mut bytes);
-    }
-    let is_zero = bytes.iter().all(|b| *b == 0);
-    let sign_bit = bytes[width - 1] & 0x80 != 0;
-    let in_range = is_zero
-        || if signed {
-            sign_bit == negative
-        } else {
-            !negative
-        };
-    in_range.then_some(bytes)
+    (has_valid_sign && dropped.iter().all(|byte| *byte == fill)).then_some(())
 }
 
-/// Format a two's complement little-endian integer as decimal digits.
-pub(crate) fn format_le(bytes: &[u8], signed: bool) -> String {
-    let mut bytes = bytes.to_vec();
-    let negative = signed && bytes.last().is_some_and(|b| b & 0x80 != 0);
-    if negative {
-        negate(&mut bytes);
-    }
+/// The same as [`write_le()`], but for the decimal digits of an integer.
+pub(crate) fn write_digits(
+    out: &mut Vec<u8>,
+    digits: &str,
+    signed: bool,
+    width: usize,
+) -> Option<()> {
+    let value: BigInt = digits.parse().ok()?;
+    let is_negative = value.sign() == Sign::Minus;
+    write_le(out, &value.to_signed_bytes_le(), is_negative, signed, width)
+}
 
-    let mut digits = Vec::new();
-    while bytes.iter().any(|b| *b != 0) {
-        let mut remainder = 0u16;
-        for byte in bytes.iter_mut().rev() {
-            let value = (remainder << 8) | u16::from(*byte);
-            *byte = (value / 10).to_le_bytes()[0];
-            remainder = value % 10;
-        }
-        digits.push(char::from(b'0' + remainder.to_le_bytes()[0]));
+/// Format an integer as decimal digits.
+pub(crate) fn format_le(bytes: &[u8], signed: bool) -> String {
+    if signed {
+        BigInt::from_signed_bytes_le(bytes).to_string()
+    } else {
+        BigUint::from_bytes_le(bytes).to_string()
     }
-    if digits.is_empty() {
-        digits.push('0');
-    }
-    if negative {
-        digits.push('-');
-    }
-    digits.iter().rev().collect()
 }
 
 /// Insert a decimal point so that `scale` digits follow it.
 pub(crate) fn insert_point(digits: &str, scale: u32) -> String {
-    let scale = usize::try_from(scale).unwrap_or(usize::MAX);
+    let scale = scale as usize;
     if scale == 0 {
         return digits.to_owned();
     }
@@ -87,20 +60,6 @@ pub(crate) fn insert_point(digits: &str, scale: u32) -> String {
     let padded = format!("{digits:0>width$}", width = scale + 1);
     let (whole, fraction) = padded.split_at(padded.len() - scale);
     format!("{sign}{whole}.{fraction}")
-}
-
-fn negate(bytes: &mut [u8]) {
-    let mut carry = true;
-    for byte in bytes {
-        let (value, overflow) = (!*byte).overflowing_add(u8::from(carry));
-        *byte = value;
-        carry = overflow;
-    }
-}
-
-fn low_u32(value: u64) -> u32 {
-    let [a, b, c, d, ..] = value.to_le_bytes();
-    u32::from_le_bytes([a, b, c, d])
 }
 
 #[cfg(test)]
@@ -121,7 +80,8 @@ mod tests {
             (i256_min, true, 32),
             (u512_max, false, 64),
         ] {
-            let bytes = parse_le(text, signed, width).unwrap();
+            let mut bytes = Vec::new();
+            write_digits(&mut bytes, text, signed, width).unwrap();
             assert_eq!(bytes.len(), width);
             assert_eq!(format_le(&bytes, signed), text);
         }
@@ -138,7 +98,11 @@ mod tests {
             ("1x", true, 8),
             (&"9".repeat(200), true, 64),
         ] {
-            assert_eq!(parse_le(text, signed, width), None, "{text}");
+            assert_eq!(
+                write_digits(&mut Vec::new(), text, signed, width),
+                None,
+                "{text}"
+            );
         }
     }
 

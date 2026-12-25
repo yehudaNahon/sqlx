@@ -5,6 +5,7 @@ use std::sync::Arc;
 pub(crate) use sqlx_core::type_info::TypeInfo;
 
 use crate::error::Error;
+use crate::protocol::sql::{quote_identifier, quote_literal};
 use crate::protocol::type_parser;
 use crate::types::ClickHouseIntervalUnit;
 
@@ -124,7 +125,8 @@ impl TypeKind {
     }
 }
 
-const MAX_DECIMAL_PRECISION: u32 = 153;
+/// The precision of `Decimal512`, the widest decimal of ClickHouse.
+pub(crate) const MAX_DECIMAL_PRECISION: u32 = 153;
 
 /// The width of the integer that stores a decimal of this precision.
 pub(crate) fn decimal_bytes(precision: u32) -> usize {
@@ -169,6 +171,10 @@ impl ClickHouseTypeInfo {
         TypeKind::Array(element).into()
     }
 
+    pub(crate) fn tuple(fields: impl IntoIterator<Item = Self>) -> Self {
+        TypeKind::Tuple(fields.into_iter().map(|ty| (None, ty)).collect()).into()
+    }
+
     pub(crate) fn datetime64_utc(precision: u32) -> Self {
         TypeKind::DateTime64 {
             precision,
@@ -177,11 +183,11 @@ impl ClickHouseTypeInfo {
         .into()
     }
 
-    /// Get the type that can represent `NULL` in addition to the values of this type.
+    /// Get the type that can represent `NULL` in addition to the values of this type. ClickHouse does
+    /// not allow a composite type inside `Nullable()`.
     pub(crate) fn into_nullable(self) -> Self {
         match self.kind() {
             TypeKind::Nullable(_) | TypeKind::Variant(_) | TypeKind::Dynamic => self,
-            // ClickHouse does not allow these types inside `Nullable()`.
             TypeKind::Array(_) | TypeKind::Map(..) | TypeKind::Tuple(_) | TypeKind::Opaque => {
                 TypeKind::Nullable(TypeKind::Nothing.into()).into()
             }
@@ -219,23 +225,6 @@ impl ClickHouseTypeInfo {
                 TypeKind::Variant(types) => types.iter().any(|ty| ty.contains(predicate)),
                 _ => false,
             }
-    }
-
-    /// Replace this type or the types inside it, where `f` returns a type.
-    pub(crate) fn replace(&self, f: &dyn Fn(&Self) -> Option<Self>) -> Self {
-        f(self).unwrap_or_else(|| match self.kind() {
-            TypeKind::Nullable(inner) => TypeKind::Nullable(inner.replace(f)).into(),
-            TypeKind::Array(element) => Self::array(element.replace(f)),
-            TypeKind::Map(key, value) => TypeKind::Map(key.replace(f), value.replace(f)).into(),
-            TypeKind::Tuple(fields) => TypeKind::Tuple(
-                fields
-                    .iter()
-                    .map(|(name, ty)| (name.clone(), ty.replace(f)))
-                    .collect(),
-            )
-            .into(),
-            _ => self.clone(),
-        })
     }
 
     #[doc(hidden)]
@@ -309,23 +298,6 @@ impl<'de> serde::Deserialize<'de> for ClickHouseTypeInfo {
     }
 }
 
-/// Writes `value` between `quote` characters, with backslash escapes.
-pub(crate) fn write_quoted(f: &mut impl Write, quote: char, value: &str) -> fmt::Result {
-    f.write_char(quote)?;
-    for c in value.chars() {
-        match c {
-            '\0' => f.write_str("\\0")?,
-            '\\' => f.write_str("\\\\")?,
-            c if c == quote => {
-                f.write_char('\\')?;
-                f.write_char(c)?;
-            }
-            c => f.write_char(c)?,
-        }
-    }
-    f.write_char(quote)
-}
-
 fn write_separated<T>(
     f: &mut Formatter<'_>,
     items: impl IntoIterator<Item = T>,
@@ -361,11 +333,7 @@ impl Display for TypeKind {
             Self::DateTime { timezone: None } => f.write_str("DateTime"),
             Self::DateTime {
                 timezone: Some(timezone),
-            } => {
-                f.write_str("DateTime(")?;
-                write_quoted(f, '\'', timezone)?;
-                f.write_char(')')
-            }
+            } => write!(f, "DateTime({})", quote_literal(timezone)),
             Self::DateTime64 {
                 precision,
                 timezone: None,
@@ -373,19 +341,14 @@ impl Display for TypeKind {
             Self::DateTime64 {
                 precision,
                 timezone: Some(timezone),
-            } => {
-                write!(f, "DateTime64({precision}, ")?;
-                write_quoted(f, '\'', timezone)?;
-                f.write_char(')')
-            }
+            } => write!(f, "DateTime64({precision}, {})", quote_literal(timezone)),
             Self::Time => f.write_str("Time"),
             Self::Time64 { precision } => write!(f, "Time64({precision})"),
             Self::Interval(unit) => write!(f, "Interval{unit:?}"),
             Self::Enum { bytes, variants } => {
                 write!(f, "Enum{}(", bytes * 8)?;
                 write_separated(f, variants, |f, (name, value)| {
-                    write_quoted(f, '\'', name)?;
-                    write!(f, " = {value}")
+                    write!(f, "{} = {value}", quote_literal(name))
                 })?;
                 f.write_char(')')
             }
@@ -403,8 +366,7 @@ impl Display for TypeKind {
                 f.write_str("Tuple(")?;
                 write_separated(f, fields, |f, (name, ty)| {
                     if let Some(name) = name {
-                        write_quoted(f, '`', name)?;
-                        f.write_char(' ')?;
+                        write!(f, "{} ", quote_identifier(name))?;
                     }
                     f.write_str(ty.name())
                 })?;

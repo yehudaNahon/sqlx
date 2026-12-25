@@ -64,13 +64,7 @@ where
     let result = if signed {
         read_i128(bytes).and_then(|value| T::try_from(value).ok())
     } else {
-        let (low, high) = bytes.split_at(cmp::min(bytes.len(), 16));
-        let mut wide = [0; 16];
-        wide[..low.len()].copy_from_slice(low);
-        high.iter()
-            .all(|byte| *byte == 0)
-            .then(|| T::try_from(u128::from_le_bytes(wide)).ok())
-            .flatten()
+        extend(bytes, 0).and_then(|wide| T::try_from(u128::from_le_bytes(wide)).ok())
     };
     result.ok_or_else(|| {
         format!(
@@ -85,10 +79,14 @@ where
 /// Read a signed little-endian integer. Returns `None` if the value does not fit.
 pub(crate) fn read_i128(bytes: &[u8]) -> Option<i128> {
     let is_negative = bytes.last().is_some_and(|byte| byte & 0x80 != 0);
-    let fill = if is_negative { 0xff } else { 0 };
+    let value = i128::from_le_bytes(extend(bytes, if is_negative { 0xff } else { 0 })?);
+    ((value < 0) == is_negative).then_some(value)
+}
+
+/// Change the width of an integer to 16 bytes. Returns `None` if the value does not fit.
+fn extend(bytes: &[u8], fill: u8) -> Option<[u8; 16]> {
     let (low, high) = bytes.split_at(cmp::min(bytes.len(), 16));
     let mut wide = [fill; 16];
     wide[..low.len()].copy_from_slice(low);
-    let value = i128::from_le_bytes(wide);
-    (high.iter().all(|byte| *byte == fill) && (value < 0) == is_negative).then_some(value)
+    high.iter().all(|byte| *byte == fill).then_some(wide)
 }

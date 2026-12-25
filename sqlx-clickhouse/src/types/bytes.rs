@@ -63,6 +63,16 @@ impl Type<ClickHouse> for Vec<u8> {
     }
 }
 
+impl Encode<'_, ClickHouse> for Vec<u8> {
+    fn encode(self, buf: &mut ClickHouseArgumentBuffer) -> Result<IsNull, BoxDynError> {
+        buf.put(Value::Bytes(self))
+    }
+
+    fn encode_by_ref(&self, buf: &mut ClickHouseArgumentBuffer) -> Result<IsNull, BoxDynError> {
+        buf.put(Value::Bytes(self.clone()))
+    }
+}
+
 impl Decode<'_, ClickHouse> for Vec<u8> {
     fn decode(value: ClickHouseValueRef<'_>) -> Result<Self, BoxDynError> {
         <&[u8] as Decode<ClickHouse>>::decode(value).map(ToOwned::to_owned)
@@ -96,4 +106,3 @@ forward_encode_impl!(Arc<[u8]>, &[u8], ClickHouse);
 forward_encode_impl!(Rc<[u8]>, &[u8], ClickHouse);
 forward_encode_impl!(Box<[u8]>, &[u8], ClickHouse);
 forward_encode_impl!(Cow<'_, [u8]>, &[u8], ClickHouse);
-forward_encode_impl!(Vec<u8>, &[u8], ClickHouse);

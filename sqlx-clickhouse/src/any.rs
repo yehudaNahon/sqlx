@@ -1,9 +1,7 @@
-use std::pin::pin;
-
 use either::Either;
 use futures_core::future::BoxFuture;
 use futures_core::stream::BoxStream;
-use futures_util::{FutureExt, StreamExt, TryStreamExt};
+use futures_util::{FutureExt, StreamExt};
 use sqlx_core::any::{
     AnyArguments, AnyColumn, AnyConnectOptions, AnyConnectionBackend, AnyQueryResult, AnyRow,
     AnyStatement, AnyTypeInfo, AnyTypeInfoKind,
@@ -111,13 +109,8 @@ impl AnyConnectionBackend for ClickHouseConnection {
             .map_err(sqlx_core::Error::Encode);
 
         Box::pin(async move {
-            let mut stream = pin!(self.run(query, arguments));
-            while let Some(item) = stream.try_next().await? {
-                if let Either::Right(row) = item {
-                    return Ok(Some(AnyRow::try_from(&row)?));
-                }
-            }
-            Ok(None)
+            let row = Executor::fetch_optional(self, (query, arguments?)).await?;
+            row.as_ref().map(AnyRow::try_from).transpose()
         })
     }
 
@@ -152,26 +145,29 @@ impl<'a> TryFrom<&'a ClickHouseTypeInfo> for AnyTypeInfo {
         let kind = match type_info.non_null().kind() {
             TypeKind::Nothing => AnyTypeInfoKind::Null,
             TypeKind::Bool => AnyTypeInfoKind::Bool,
-            TypeKind::Int { signed, bytes } => match (signed, bytes) {
-                (_, 1) | (true, 2) => AnyTypeInfoKind::SmallInt,
-                (false, 2) | (true, 4) => AnyTypeInfoKind::Integer,
-                (false, 4) | (_, 8) => AnyTypeInfoKind::BigInt,
-                _ => return Err(unsupported(type_info)),
-            },
+            TypeKind::Int { bytes: 1, .. }
+            | TypeKind::Int {
+                signed: true,
+                bytes: 2,
+            } => AnyTypeInfoKind::SmallInt,
+            TypeKind::Int { bytes: 2, .. }
+            | TypeKind::Int {
+                signed: true,
+                bytes: 4,
+            } => AnyTypeInfoKind::Integer,
+            TypeKind::Int { bytes: 4 | 8, .. } => AnyTypeInfoKind::BigInt,
             TypeKind::Float { bytes: 8 } => AnyTypeInfoKind::Double,
             TypeKind::Float { .. } => AnyTypeInfoKind::Real,
             TypeKind::String | TypeKind::Enum { .. } | TypeKind::Json => AnyTypeInfoKind::Text,
             TypeKind::FixedString(_) => AnyTypeInfoKind::Blob,
-            _ => return Err(unsupported(type_info)),
+            _ => {
+                return Err(sqlx_core::Error::AnyDriverError(
+                    format!("Any driver does not support ClickHouse type {type_info}").into(),
+                ))
+            }
         };
         Ok(AnyTypeInfo { kind })
     }
-}
-
-fn unsupported(type_info: &ClickHouseTypeInfo) -> sqlx_core::Error {
-    sqlx_core::Error::AnyDriverError(
-        format!("Any driver does not support ClickHouse type {type_info}").into(),
-    )
 }
 
 impl<'a> TryFrom<&'a ClickHouseColumn> for AnyColumn {

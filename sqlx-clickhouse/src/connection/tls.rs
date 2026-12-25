@@ -19,7 +19,7 @@ async fn maybe_upgrade<S: Socket>(
     socket: S,
     options: &ClickHouseConnectOptions,
 ) -> Result<Box<dyn Socket>, Error> {
-    let ssl_mode = options.effective_ssl_mode();
+    let ssl_mode = options.get_ssl_mode();
     if ssl_mode == ClickHouseSslMode::Disabled {
         return Ok(Box::new(socket));
     }

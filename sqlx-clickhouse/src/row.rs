@@ -13,7 +13,6 @@ pub(crate) use sqlx_core::row::*;
 pub struct ClickHouseRow {
     pub(crate) columns: Columns,
     pub(crate) data: Bytes,
-    /// The end of each value in `data`.
     pub(crate) ends: Box<[usize]>,
 }
 
@@ -33,7 +32,7 @@ impl Row for ClickHouseRow {
         let ty = Cow::Borrowed(&self.columns.columns[index].type_info);
 
         Reader::new(&self.data[start..self.ends[index]])
-            .value(ty)
+            .resolve(ty)
             .map(|value| value.with_row(&self.data))
             .map_err(|source| Error::ColumnDecode {
                 index: format!("{index:?}"),

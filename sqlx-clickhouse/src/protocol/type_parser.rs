@@ -21,42 +21,19 @@ pub(crate) fn parse(name: &str) -> Result<ClickHouseTypeInfo> {
     Ok(ty)
 }
 
-/// Get the representation of a geometric type, which is an alias for a composite type.
-pub(crate) fn geometric_type(name: &str) -> Option<ClickHouseTypeInfo> {
-    let array = |name: &str| {
-        Some(TypeKind::Array(
-            geometric_type(name).expect("BUG: unknown geometric type"),
-        ))
-    };
-    let kind = match name {
-        "Point" => {
-            let coordinate = ClickHouseTypeInfo::from(TypeKind::Float { bytes: 8 });
-            Some(TypeKind::Tuple(vec![
-                (None, coordinate.clone()),
-                (None, coordinate),
-            ]))
+/// Get the type for which a geometric type is an alias.
+fn geometric_type(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "Point" => "Tuple(Float64, Float64)",
+        "Ring" | "LineString" | "MultiPoint" => "Array(Point)",
+        "Polygon" => "Array(Ring)",
+        "MultiLineString" => "Array(LineString)",
+        "MultiPolygon" => "Array(Polygon)",
+        "Geometry" => {
+            "Variant(LineString, MultiLineString, MultiPolygon, Point, Polygon, Ring, MultiPoint)"
         }
-        "Ring" | "LineString" | "MultiPoint" => array("Point"),
-        "Polygon" => array("Ring"),
-        "MultiLineString" => array("LineString"),
-        "MultiPolygon" => array("Polygon"),
-        "Geometry" => Some(TypeKind::Variant(
-            [
-                "LineString",
-                "MultiLineString",
-                "MultiPolygon",
-                "Point",
-                "Polygon",
-                "Ring",
-                "MultiPoint",
-            ]
-            .into_iter()
-            .filter_map(geometric_type)
-            .collect(),
-        )),
-        _ => None,
-    }?;
-    Some(ClickHouseTypeInfo::with_name(name.to_owned(), kind))
+        _ => return None,
+    })
 }
 
 struct Parser<'a> {
@@ -303,17 +280,13 @@ impl<'a> Parser<'a> {
                     variants,
                 }
             }
-            "JSON" | "Object" => {
-                self.skip_arguments()?;
-                TypeKind::Json
-            }
-            "Dynamic" => {
-                self.skip_arguments()?;
-                TypeKind::Dynamic
-            }
             _ => {
                 self.skip_arguments()?;
-                TypeKind::Opaque
+                match name {
+                    "JSON" | "Object" => TypeKind::Json,
+                    "Dynamic" => TypeKind::Dynamic,
+                    _ => TypeKind::Opaque,
+                }
             }
         })
     }
@@ -358,7 +331,7 @@ fn simple_kind(name: &str) -> Option<TypeKind> {
             } else if let Some(bits) = name.strip_prefix("Int") {
                 int(true, bits)?
             } else {
-                geometric_type(name)?.kind().clone()
+                parse(geometric_type(name)?).ok()?.kind().clone()
             }
         }
     })

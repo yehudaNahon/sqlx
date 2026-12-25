@@ -8,30 +8,20 @@ use sqlx_core::rt;
 use sqlx_core::sql_str::AssertSqlSafe;
 
 use crate::connection::{ConnectOptions, Connection, Query};
-use crate::error::{error_codes, Error};
+use crate::error::{error_codes, error_number, Error};
 use crate::executor::Executor;
 use crate::protocol::sql::{self, StatementKind};
 use crate::query::query;
 use crate::query_as::query_as;
 use crate::query_scalar::query_scalar;
-use crate::{ClickHouse, ClickHouseConnectOptions, ClickHouseConnection, ClickHouseDatabaseError};
+use crate::{ClickHouse, ClickHouseConnectOptions, ClickHouseConnection};
 
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
-/// A query that runs until it is cancelled, and starts its response immediately.
-///
-/// The server sees that the client is gone only when it sends data, so the query makes a row for
-/// each block.
+/// A query that runs until it is cancelled, and starts its response immediately. The server sees that
+/// the client is gone only when it sends data, so the query makes a row for each block.
 const LOCK_QUERY: &str = "SELECT sleepEachRow(0.1) FROM system.numbers \
                           SETTINGS max_block_size = 1, max_threads = 1, max_execution_time = 0";
-
-/// Prevents that two migrators run at the same time.
-///
-/// ClickHouse does not have locks, but a query ID can be in use only one time. A query that does
-/// not end holds the lock. It ends when this connection closes.
-pub(crate) struct MigrationLock {
-    _connection: ClickHouseConnection,
-}
 
 fn parse_for_maintenance(url: &str) -> Result<(ClickHouseConnectOptions, String), Error> {
     let mut options = ClickHouseConnectOptions::from_str(url)?;
@@ -90,13 +80,13 @@ impl Migrate for ClickHouseConnection {
         })
     }
 
+    /// Create a table where each change of a migration adds a row, because an update of a row is not
+    /// immediate in ClickHouse. The row with the highest revision is the current state.
     fn ensure_migrations_table<'e>(
         &'e mut self,
         table_name: &'e str,
     ) -> BoxFuture<'e, Result<(), MigrateError>> {
         Box::pin(async move {
-            // An update of a row is not immediate in ClickHouse. Each change adds a row instead,
-            // and the row with the highest revision is the current state of a migration.
             self.execute(AssertSqlSafe(format!(
                 r#"
 CREATE TABLE IF NOT EXISTS {table_name} (
@@ -154,6 +144,8 @@ ORDER BY version
         })
     }
 
+    /// ClickHouse does not have locks, but a query ID can be in use only one time. A query that does
+    /// not end holds the lock. It ends when its connection closes.
     fn lock(&mut self) -> BoxFuture<'_, Result<(), MigrateError>> {
         Box::pin(async move {
             if self.inner.migration_lock.is_some() {
@@ -172,13 +164,16 @@ ORDER BY version
                     .setting("wait_end_of_query", 0);
                 match connection.inner.execute(query).await {
                     Ok(_) => break,
-                    Err(error) if is_running(&error) => rt::sleep(LOCK_RETRY_INTERVAL).await,
+                    Err(error)
+                        if error_number(&error)
+                            == Some(error_codes::QUERY_WITH_SAME_ID_IS_ALREADY_RUNNING) =>
+                    {
+                        rt::sleep(LOCK_RETRY_INTERVAL).await
+                    }
                     Err(error) => return Err(error.into()),
                 }
             }
-            self.inner.migration_lock = Some(MigrationLock {
-                _connection: connection,
-            });
+            self.inner.migration_lock = Some(connection);
             Ok(())
         })
     }
@@ -188,14 +183,14 @@ ORDER BY version
         Box::pin(future::ready(Ok(())))
     }
 
+    /// ClickHouse cannot change tables in a transaction. If the migration fails, its row stays in the
+    /// table and `dirty_version()` reports it.
     fn apply<'e>(
         &'e mut self,
         table_name: &'e str,
         migration: &'e Migration,
     ) -> BoxFuture<'e, Result<Duration, MigrateError>> {
         Box::pin(async move {
-            // ClickHouse cannot change tables in a transaction. If the migration fails, its row
-            // stays in the table and `dirty_version()` reports it.
             let start = Instant::now();
             record(self, table_name, migration, State::Failed).await?;
 
@@ -274,11 +269,4 @@ SELECT ?, ?, ?, ?, ?, ?, (SELECT max(revision) FROM {table_name} WHERE version =
     .execute(conn)
     .await?;
     Ok(())
-}
-
-fn is_running(error: &Error) -> bool {
-    error
-        .as_database_error()
-        .and_then(|error| error.try_downcast_ref::<ClickHouseDatabaseError>())
-        .is_some_and(|error| error.number() == error_codes::QUERY_WITH_SAME_ID_IS_ALREADY_RUNNING)
 }

@@ -10,11 +10,12 @@ use hyper::{Method, Request};
 use serde::Deserialize;
 use sqlx_core::{rt, Url};
 
-use super::http::{self, Body, BodySender, HttpStream};
+use super::http::{Body, BodySender, HttpStream};
 use super::response::{BodyReader, RowReader};
 use super::{ConnectionInner, RunningQuery, Server};
-use crate::error::{error_codes, Error};
-use crate::protocol::sql::{self, StatementKind, Token};
+use crate::error::{error_codes, error_number, Error};
+use crate::options::set_parameter;
+use crate::protocol::sql::{self, StatementKind};
 use crate::row::Row;
 use crate::{ClickHouseDatabaseError, ClickHouseQueryResult};
 
@@ -46,7 +47,7 @@ const HTTP_PARAMETERS: &[&str] = &[
 /// A statement to send to the server.
 pub(crate) struct Query {
     sql: Vec<u8>,
-    kind: StatementKind,
+    pub(super) kind: StatementKind,
     parameters: Vec<(String, Vec<u8>)>,
     settings: Vec<(&'static str, String)>,
     id: String,
@@ -63,17 +64,6 @@ impl Query {
             id: random_id(),
             upload: None,
         }
-    }
-
-    /// Returns `true` if the statement can change whether the user can change settings.
-    pub(super) fn changes_permissions(&self) -> bool {
-        let is_related = |token: Token<'_>| {
-            ["execute", "profile", "readonly", "role"]
-                .iter()
-                .any(|word| token.is_word(word))
-        };
-        self.kind == StatementKind::Session
-            && sql::tokens(&String::from_utf8_lossy(&self.sql)).any(|(_, token)| is_related(token))
     }
 
     pub(crate) fn parameters(mut self, parameters: Vec<(String, Vec<u8>)>) -> Self {
@@ -100,12 +90,17 @@ impl Query {
     }
 }
 
-/// The head of a successful response.
+/// The head of a successful response. It has a format if the statement has a result set.
 pub(crate) struct Response {
-    /// The format of the result set, if the statement has one.
     pub(super) format: Option<String>,
     pub(crate) result: ClickHouseQueryResult,
     exception_tag: Option<String>,
+}
+
+impl Response {
+    pub(crate) fn body(&self) -> BodyReader {
+        BodyReader::new(self.exception_tag.clone())
+    }
 }
 
 #[derive(Deserialize)]
@@ -131,13 +126,26 @@ impl ConnectionInner {
     /// Send the start of `query`. Then upload its data, if any, and get the response.
     pub(crate) async fn start(&mut self, query: Query) -> Result<(), Error> {
         self.flush().await?;
-        if query.kind == StatementKind::Session {
+        if query.kind.needs_session() {
             self.open_session().await?;
         }
         self.send(query).await
     }
 
     async fn send(&mut self, query: Query) -> Result<(), Error> {
+        let running = RunningQuery {
+            id: Some(query.id.clone()),
+            is_read_only: query.kind.is_read_only(),
+        };
+        let request = self.request(query)?;
+        self.send_request(request, running).await
+    }
+
+    async fn send_request(
+        &mut self,
+        request: Request<Body>,
+        running: RunningQuery,
+    ) -> Result<(), Error> {
         let is_open = match &mut self.http {
             Some(http) => http.ready().await,
             None => false,
@@ -145,13 +153,6 @@ impl ConnectionInner {
         if !is_open {
             self.connect().await?;
         }
-
-        let running = RunningQuery {
-            id: query.id.clone(),
-            is_read_only: query.kind.is_read_only(),
-            is_upload: query.upload.is_some(),
-        };
-        let request = self.request(query)?;
         self.http_mut()?.send(request);
         self.running = Some(running);
         Ok(())
@@ -162,6 +163,14 @@ impl ConnectionInner {
         let http = self.http.insert(HttpStream::connect(&self.options).await?);
         http.ready().await;
         Ok(())
+    }
+
+    /// Close the HTTP connection if it is idle. The session stays open.
+    pub(super) fn release_http(&mut self) {
+        if self.http.as_ref().is_some_and(HttpStream::is_idle) {
+            self.http = None;
+            self.running = None;
+        }
     }
 
     fn http_mut(&mut self) -> Result<&mut HttpStream, Error> {
@@ -179,28 +188,26 @@ impl ConnectionInner {
         Ok(self.http_mut()?.send_data(body, data).await)
     }
 
+    /// Wait for the head of the response. If the server closed an idle connection before it received
+    /// the request, this sends the request again.
     pub(crate) async fn response(&mut self) -> Result<Response, Error> {
-        let is_upload = self.running.as_ref().is_some_and(|query| query.is_upload);
         let parts = match self.http_mut()?.response().await {
             Ok(parts) => parts,
-            Err(mut error) => {
-                // The server closed the idle connection before it received this request.
-                let Some(request) = error.take_message().filter(|_| !is_upload) else {
-                    return Err(http::into_error(error.into_error()));
+            Err((error, request)) => {
+                let Some(request) = request.filter(|r| matches!(r.body(), Either::Left(_))) else {
+                    return Err(error);
                 };
                 self.connect().await?;
                 let http = self.http_mut()?;
-                http.send(request);
-                http.response()
-                    .await
-                    .map_err(|error| http::into_error(error.into_error()))?
+                http.send(*request);
+                http.response().await.map_err(|(error, _)| error)?
             }
         };
 
         let has_exception = parts.headers.contains_key("x-clickhouse-exception-code");
         if has_exception || !parts.status.is_success() {
             let mut body = Vec::new();
-            while let Some(data) = self.http_mut()?.data().await.map_err(http::into_error)? {
+            while let Some(data) = self.http_mut()?.data().await? {
                 body.extend_from_slice(&data);
                 if body.len() > MAX_ERROR_LEN {
                     break;
@@ -247,15 +254,10 @@ impl ConnectionInner {
             }
         }
 
-        let body = self.body(response);
         let json_is_text = self.server.sends_json_as_text();
-        RowReader::new(body, json_is_text, self.http_mut()?)
+        RowReader::new(response.body(), json_is_text, self.http_mut()?)
             .await
             .map(Some)
-    }
-
-    pub(crate) fn body(&self, response: &Response) -> BodyReader {
-        BodyReader::new(response.exception_tag.clone())
     }
 
     pub(super) async fn next_row(
@@ -295,7 +297,6 @@ impl ConnectionInner {
             }
         };
 
-        // Only the path and the query of this URL are in use.
         let url = Url::parse_with_params("http://localhost/", settings).map_err(Error::config)?;
         let mut request = Request::builder()
             .method(Method::POST)
@@ -306,23 +307,18 @@ impl ConnectionInner {
         Ok(request)
     }
 
+    /// Get the parameters of a request. A session already has the settings of the options, and `SET`
+    /// can change them. In a transaction, an asynchronous insert is not possible.
     fn settings(&self, query: &Query) -> Vec<(String, String)> {
-        let mut settings: Vec<(String, String)> = Vec::new();
-        let mut set = |name: &str, value: &str| {
-            if name != "role" {
-                settings.retain(|(known, _)| known != name);
-            }
-            settings.push((name.to_owned(), value.to_owned()));
-        };
+        let mut settings = Vec::new();
+        let mut set =
+            |name: &str, value: &str| set_parameter(&mut settings, name.into(), value.into());
 
         for (name, value) in self.server.settings() {
             set(name, value);
         }
-        if self.session_id.is_some() {
-            set("session_timeout", SESSION_TIMEOUT);
-        }
+        set("session_timeout", SESSION_TIMEOUT);
         for (name, value) in &self.options.settings {
-            // The session has the settings, and `SET` can change them.
             if self.session_id.is_none() || HTTP_PARAMETERS.contains(&&**name) {
                 set(name, value);
             }
@@ -332,7 +328,6 @@ impl ConnectionInner {
             set("session_check", "1");
         }
         if self.transaction.is_open() {
-            // An asynchronous insert is not possible in a transaction.
             set("async_insert", "0");
         }
         if query.sql.len() > MAX_QUERY_SIZE && !self.server.is_locked {
@@ -346,6 +341,7 @@ impl ConnectionInner {
         settings
     }
 
+    /// Get the headers of a request. A session already has the database, and `USE` can change it.
     fn headers(&self) -> Result<HeaderMap, Error> {
         let options = &self.options;
         let value = |text: &str| HeaderValue::from_bytes(text.as_bytes()).map_err(Error::config);
@@ -357,7 +353,7 @@ impl ConnectionInner {
         };
 
         let mut headers = HeaderMap::new();
-        let host = format!("{}:{}", options.host, options.effective_port());
+        let host = format!("{}:{}", options.host, options.get_port());
         headers.insert(HOST, value(&host)?);
         headers.insert(
             USER_AGENT,
@@ -376,14 +372,17 @@ impl ConnectionInner {
                 }
             }
         }
-        // The session has the database, and `USE` can change it.
         if let (Some(database), None) = (&options.database, &self.session_id) {
             headers.insert("x-clickhouse-database", value(database)?);
         }
         Ok(headers)
     }
 
-    pub(super) async fn identify_server(&mut self) -> Result<Server, Error> {
+    /// Find out the version of the server, and if the user can change settings.
+    ///
+    /// The server rejects a query with settings if the user cannot change them.
+    pub(super) async fn identify_server(&mut self) -> Result<(), Error> {
+        self.server.is_locked = true;
         let query = Query::new(
             "SELECT version(), toUInt64(getSetting('readonly'))",
             StatementKind::Select,
@@ -400,20 +399,13 @@ impl ConnectionInner {
 
         let version: String = row.try_get(0)?;
         let mut parts = version.split('.').map(|part| part.parse().unwrap_or(0));
-        Ok(Server {
+        self.server = Server {
             version: (
                 parts.next().unwrap_or_default(),
                 parts.next().unwrap_or_default(),
             ),
             is_locked: row.try_get::<u64, _>(1)? == 1,
-        })
-    }
-
-    /// Find out if the user can still change settings, after a statement that can change that.
-    pub(super) async fn identify_server_again(&mut self) -> Result<(), Error> {
-        // The server rejects a query with settings if the user cannot change them.
-        self.server.is_locked = true;
-        self.server = self.identify_server().await?;
+        };
         Ok(())
     }
 
@@ -433,12 +425,10 @@ impl ConnectionInner {
             .iter()
             .filter(|(name, _)| !HTTP_PARAMETERS.contains(&&**name))
             .map(|(name, value)| {
-                let mut literal = Vec::new();
-                sql::write_string_literal(value.as_bytes(), &mut literal);
                 format!(
                     "{} = {}",
                     sql::quote_identifier(name),
-                    String::from_utf8_lossy(&literal)
+                    sql::quote_literal(value)
                 )
             })
             .collect();
@@ -451,9 +441,7 @@ impl ConnectionInner {
 
         let id = random_id();
         for statement in statements {
-            let query = Query::new(statement, StatementKind::Session)
-                .setting("session_id", &id)
-                .setting("session_timeout", SESSION_TIMEOUT);
+            let query = Query::new(statement, StatementKind::Session).setting("session_id", &id);
             self.send(query).await?;
             self.response().await?;
             self.settle().await?;
@@ -462,12 +450,12 @@ impl ConnectionInner {
         Ok(())
     }
 
+    /// Close the session. A database error shows that the server already closed it.
     pub(super) async fn close_session(&mut self) -> Result<(), Error> {
         if self.session_id.is_some() {
             let query = Query::new("SELECT 1", StatementKind::Select).setting("close_session", 1);
             self.send(query).await?;
             match self.response().await {
-                // The session is already closed.
                 Ok(_) | Err(Error::Database(_)) => {}
                 Err(error) => return Err(error),
             }
@@ -496,6 +484,9 @@ impl ConnectionInner {
     }
 
     /// Make the connection available for the next query.
+    ///
+    /// Only a read-only query can stop before its end. If it has a session, the session is locked
+    /// until then. In a transaction, a query must run to its end, because `KILL` is also a rollback.
     async fn settle(&mut self) -> Result<(), Error> {
         let Some(running) = &self.running else {
             return Ok(());
@@ -509,8 +500,6 @@ impl ConnectionInner {
                     .await
                     .unwrap_or(false)
             } else {
-                // The statement can change data, or its end would also end the transaction. So it
-                // must run to its end.
                 http.drain(usize::MAX).await
             };
             if is_settled {
@@ -520,18 +509,15 @@ impl ConnectionInner {
             self.http = None;
         }
 
-        // Only a read-only query can stop before its end. If the query has a session, the session
-        // is locked until then.
-        if running.is_read_only && !running.id.is_empty() {
-            self.http = self.kill(&running.id).await?;
+        if let (true, Some(id)) = (running.is_read_only, &running.id) {
+            self.http = self.kill(id).await?;
         }
         self.running = None;
         Ok(())
     }
 
-    /// Stop the query `id` and wait for its end.
-    ///
-    /// This uses a new HTTP connection. Returns that connection if it is available for a new query.
+    /// Stop the query `id` and wait for its end. If the user does not have the permission, the query
+    /// continues. This uses a new HTTP connection, and returns it if it is available for a new query.
     async fn kill(&self, id: &str) -> Result<Option<HttpStream>, Error> {
         let mut other = ConnectionInner::new(self.options.clone());
         other.server = self.server;
@@ -540,7 +526,6 @@ impl ConnectionInner {
             .send(Query::new(statement, StatementKind::Other))
             .await?;
         match other.response().await {
-            // The user does not have the permission. The query continues to its end.
             Err(Error::Database(error)) => tracing::debug!("could not cancel a query: {error}"),
             Err(error) => return Err(error),
             Ok(_) => {}
@@ -551,11 +536,11 @@ impl ConnectionInner {
         })
     }
 
+    /// Make sure that the server is available, and that the session still exists.
     pub(super) async fn ping(&mut self) -> Result<(), Error> {
         self.flush().await?;
 
         if self.session_id.is_some() {
-            // This also makes sure that the session exists.
             self.execute(Query::new("SELECT 1", StatementKind::Select))
                 .await?;
             return self.settle().await;
@@ -567,19 +552,11 @@ impl ConnectionInner {
             .map_err(Error::config)?;
         *request.headers_mut() = self.headers()?;
 
-        let is_open = match &mut self.http {
-            Some(http) => http.ready().await,
-            None => false,
-        };
-        if !is_open {
-            self.connect().await?;
-        }
-        self.http_mut()?.send(request);
-        self.running = Some(RunningQuery {
-            id: String::new(),
+        let running = RunningQuery {
+            id: None,
             is_read_only: true,
-            is_upload: false,
-        });
+        };
+        self.send_request(request, running).await?;
         self.response().await?;
         self.settle().await
     }
@@ -587,12 +564,8 @@ impl ConnectionInner {
 
 /// Returns `true` if `ROLLBACK` failed because the start of the transaction failed.
 fn has_no_transaction(error: &Error) -> bool {
-    let code = error
-        .as_database_error()
-        .and_then(|error| error.try_downcast_ref::<ClickHouseDatabaseError>())
-        .map(ClickHouseDatabaseError::number);
     matches!(
-        code,
+        error_number(error),
         Some(error_codes::INVALID_TRANSACTION | error_codes::NOT_IMPLEMENTED)
     )
 }
@@ -613,19 +586,22 @@ impl Server {
         self.version >= (26, 7) || self.is_locked
     }
 
+    /// Get the settings that the driver needs. For example, the server must not hide an exception in
+    /// the data of a JSON format.
     fn settings(self) -> impl Iterator<Item = (&'static str, &'static str)> {
-        // The first query finds out if the user can change settings.
-        let can_set = !self.is_locked && self.version != (0, 0);
         [
             (!self.marks_exceptions(), "wait_end_of_query", "1"),
-            (can_set, "cancel_http_readonly_queries_on_client_close", "1"),
-            // The server must not hide an exception in the data of a JSON format.
-            (can_set, "http_write_exception_in_output_format", "0"),
             (
-                can_set && !self.parses_floats_exactly(),
-                "precise_float_parsing",
+                !self.is_locked,
+                "cancel_http_readonly_queries_on_client_close",
                 "1",
             ),
+            (
+                !self.is_locked,
+                "http_write_exception_in_output_format",
+                "0",
+            ),
+            (!self.parses_floats_exactly(), "precise_float_parsing", "1"),
             (
                 self.sends_json_as_text(),
                 "output_format_binary_write_json_as_string",

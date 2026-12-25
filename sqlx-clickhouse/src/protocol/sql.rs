@@ -6,25 +6,18 @@ use memchr::memmem;
 
 use crate::protocol::type_parser;
 
+/// A `Word` is a keyword, an unquoted identifier or a number. `??` stands for a literal `?`.
+///
+/// `Values` is the keyword before the rows of an `INSERT` statement. `Data` is the inline data that
+/// follows its `FORMAT` clause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Token<'a> {
-    /// A keyword, an unquoted identifier or a number.
     Word(&'a str),
-    Open,
-    Close,
     Semicolon,
-    /// `?`
     Placeholder,
-    /// `??`, which stands for a literal `?`.
     EscapedPlaceholder,
-    /// `{name:Type}`
-    Parameter {
-        name: &'a str,
-        ty: &'a str,
-    },
-    /// The keyword before the rows of an `INSERT` statement.
+    Parameter { name: &'a str, ty: &'a str },
     Values,
-    /// The inline data that follows `INSERT … FORMAT <name>`.
     Data,
     Other,
 }
@@ -45,24 +38,25 @@ pub(crate) struct Tokens<'a> {
 }
 
 /// The part of a statement, to find the start of the data of an `INSERT`.
+///
+/// `Insert` is an `INSERT` statement up to its query or its data. `Query` is its query.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
     Start,
-    /// An `INSERT` statement, up to its query or its data.
     Insert,
-    /// The query of an `INSERT` statement.
     Query,
     Data,
     Other,
 }
 
 /// The meaning of the previous token for the next one.
+///
+/// After `Incomplete`, an expression or a name must follow, so the next word is not a clause. After
+/// `Format`, the name of a format must follow.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Previous {
-    /// An expression or a name must follow, so the next word is not a clause.
     Incomplete,
     Complete,
-    /// The name of a format must follow.
     Format,
 }
 
@@ -244,6 +238,9 @@ impl<'a> Tokens<'a> {
     }
 
     /// Finds the clauses of an `INSERT` statement that data follows. Updates the state.
+    ///
+    /// The end of a string, of a quoted name or of a list completes an expression. A word after an
+    /// incomplete expression is a name, except for a keyword such as in `INTO TABLE`.
     fn classify(&mut self, start: usize, token: Token<'a>) -> Token<'a> {
         let previous = std::mem::replace(&mut self.previous, Previous::Complete);
         let word = match token {
@@ -252,15 +249,10 @@ impl<'a> Tokens<'a> {
                 self.section = Section::Start;
                 return token;
             }
-            Token::Open => {
-                self.previous = Previous::Incomplete;
-                return token;
-            }
             Token::Other => {
-                // The end of a string, a quoted name, or a list completes an expression.
                 let first = self.sql.as_bytes()[start];
                 if matches!(first, b'!'..=b'~')
-                    && !matches!(first, b'\'' | b'"' | b'`' | b']' | b'}' | b'$')
+                    && !matches!(first, b'\'' | b'"' | b'`' | b')' | b']' | b'}' | b'$')
                 {
                     self.previous = Previous::Incomplete;
                 }
@@ -285,7 +277,6 @@ impl<'a> Tokens<'a> {
             _ => INCOMPLETE,
         };
         match previous {
-            // This is a name, unless a different keyword follows, such as in `INTO TABLE`.
             Previous::Incomplete if !is_one_of(word, keywords) => {}
             Previous::Format if word.eq_ignore_ascii_case("VALUES") => return Token::Values,
             Previous::Format => self.section = Section::Data,
@@ -333,7 +324,10 @@ impl<'a> Tokens<'a> {
         let is_tag = tag[1..tag_len - 1]
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
-        let Some(end) = memmem::find(&rest[tag_len..], tag).filter(|_| is_tag) else {
+        if !is_tag {
+            return false;
+        }
+        let Some(end) = memmem::find(&rest[tag_len..], tag) else {
             return false;
         };
         self.pos += tag_len + end + tag_len;
@@ -342,19 +336,16 @@ impl<'a> Tokens<'a> {
 
     /// Reads `{name:Type}`. Other braces are a map literal or a syntax error.
     fn parameter(&mut self) -> Option<Token<'a>> {
-        let start = self.pos + 1;
-        let body = &self.sql[start..];
-        let colon = body.find(':')?;
-        let name = body[..colon].trim();
-        let is_identifier = !name.is_empty()
-            && !name.as_bytes()[0].is_ascii_digit()
-            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        if !is_identifier {
+        let body = self.sql[self.pos + 1..].trim_start();
+        let name_len = body.find(|c: char| !c.is_ascii_alphanumeric() && c != '_')?;
+        let (name, rest) = body.split_at(name_len);
+        let rest = rest.trim_start().strip_prefix(':')?;
+        if name.is_empty() || name.as_bytes()[0].is_ascii_digit() {
             return None;
         }
 
         let mut lookahead = tokens(self.sql);
-        lookahead.pos = start + colon + 1;
+        lookahead.pos = self.sql.len() - rest.len();
         let type_start = lookahead.pos;
         loop {
             match lookahead.rest() {
@@ -413,11 +404,11 @@ impl<'a> Iterator for Tokens<'a> {
                         b'?' => Token::Placeholder,
                         b'(' => {
                             self.depth += 1;
-                            Token::Open
+                            Token::Other
                         }
                         b')' => {
                             self.depth = self.depth.saturating_sub(1);
-                            Token::Close
+                            Token::Other
                         }
                         b';' => Token::Semicolon,
                         _ => Token::Other,
@@ -460,15 +451,15 @@ pub(crate) fn before_data(sql: &str) -> &str {
     sql
 }
 
+/// `Select` and `Metadata`, such as `SHOW`, do not change data. `Session` and `Access` change the
+/// state of the session. `Access` can also change if the user can change settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StatementKind {
-    /// A query that returns rows and does not change data.
     Select,
-    /// Another statement that does not change data, such as `SHOW`.
     Metadata,
     Insert,
-    /// A statement that changes the state of the session.
     Session,
+    Access,
     Other,
 }
 
@@ -476,19 +467,17 @@ impl StatementKind {
     pub(crate) fn is_read_only(self) -> bool {
         matches!(self, Self::Select | Self::Metadata)
     }
+
+    pub(crate) fn needs_session(self) -> bool {
+        matches!(self, Self::Session | Self::Access)
+    }
 }
 
 pub(crate) fn kind(sql: &str) -> StatementKind {
-    let mut depth = 0usize;
-    let mut words = tokens(sql).filter_map(|(_, token)| {
-        match token {
-            Token::Open => depth += 1,
-            Token::Close => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        match token {
-            Token::Word(word) => Some((depth, word.to_ascii_uppercase())),
-            _ => None,
+    let mut tokens = tokens(sql);
+    let mut words = std::iter::from_fn(|| loop {
+        if let (_, Token::Word(word)) = tokens.next()? {
+            return Some((tokens.depth, word.to_ascii_uppercase()));
         }
     });
 
@@ -506,9 +495,11 @@ pub(crate) fn kind(sql: &str) -> StatementKind {
         }
         "SHOW" | "DESCRIBE" | "DESC" | "EXISTS" | "EXPLAIN" => StatementKind::Metadata,
         "INSERT" => StatementKind::Insert,
-        "SET" | "USE" | "BEGIN" | "START" | "COMMIT" | "ROLLBACK" | "EXECUTE" => {
-            StatementKind::Session
+        "EXECUTE" => StatementKind::Access,
+        "SET" if words.any(|(_, w)| matches!(&*w, "PROFILE" | "READONLY" | "ROLE")) => {
+            StatementKind::Access
         }
+        "SET" | "USE" | "BEGIN" | "START" | "COMMIT" | "ROLLBACK" => StatementKind::Session,
         "CREATE" | "ATTACH" | "DROP" => {
             let is_temporary = words
                 .take(4)
@@ -524,17 +515,21 @@ pub(crate) fn kind(sql: &str) -> StatementKind {
     }
 }
 
-/// Write `value` as a string literal.
-pub(crate) fn write_string_literal(value: &[u8], out: &mut Vec<u8>) {
-    out.push(b'\'');
+fn write_quoted(value: &[u8], quote: u8, out: &mut Vec<u8>) {
+    out.push(quote);
     for byte in value {
-        match byte {
-            b'\'' | b'\\' => out.extend([b'\\', *byte]),
+        match *byte {
             0 => out.extend_from_slice(b"\\0"),
-            _ => out.push(*byte),
+            byte if byte == quote || byte == b'\\' => out.extend([b'\\', byte]),
+            byte => out.push(byte),
         }
     }
-    out.push(b'\'');
+    out.push(quote);
+}
+
+/// Write `value` as a string literal.
+pub(crate) fn write_string_literal(value: &[u8], out: &mut Vec<u8>) {
+    write_quoted(value, b'\'', out);
 }
 
 /// Write `value` as the text of a query parameter, which the server reads as a TSV field.
@@ -555,10 +550,18 @@ pub(crate) fn escape_parameter(value: &[u8]) -> Vec<u8> {
 
 /// Quote a name so that it is safe to use as an identifier in a query.
 pub(crate) fn quote_identifier(name: &str) -> String {
-    let mut out = String::with_capacity(name.len() + 2);
-    crate::type_info::write_quoted(&mut out, '`', name)
-        .expect("BUG: writing to a `String` does not fail");
-    out
+    quote(b'`', name)
+}
+
+/// Quote a text so that it is safe to use as a string in a query.
+pub(crate) fn quote_literal(text: &str) -> String {
+    quote(b'\'', text)
+}
+
+fn quote(quote: u8, text: &str) -> String {
+    let mut out = Vec::with_capacity(text.len() + 2);
+    write_quoted(text.as_bytes(), quote, &mut out);
+    String::from_utf8(out).expect("BUG: the escapes are valid UTF-8")
 }
 
 /// Quote a table name that can have a database name before it.

@@ -99,9 +99,9 @@ where
     fn compatible(ty: &ClickHouseTypeInfo) -> bool {
         ty.matches(|kind| match kind {
             TypeKind::Array(element) => element_compatible::<T>(element),
-            TypeKind::Map(key, value) => T::compatible(
-                &TypeKind::Tuple(vec![(None, key.clone()), (None, value.clone())]).into(),
-            ),
+            TypeKind::Map(key, value) => {
+                T::compatible(&ClickHouseTypeInfo::tuple([key.clone(), value.clone()]))
+            }
             _ => false,
         })
     }
@@ -138,8 +138,11 @@ where
     T: ClickHouseHasArrayType + Encode<'q, ClickHouse>,
 {
     fn encode_by_ref(&self, buf: &mut ClickHouseArgumentBuffer) -> Result<IsNull, BoxDynError> {
-        let items: Result<_, _> = self.iter().map(ClickHouseArgumentBuffer::encode).collect();
-        buf.put(Value::Array(items?))
+        let mut items = Vec::with_capacity(self.len());
+        for item in *self {
+            items.push(ClickHouseArgumentBuffer::encode(item)?);
+        }
+        buf.put(Value::Array(items))
     }
 }
 
@@ -175,13 +178,13 @@ where
     T: ClickHouseHasArrayType + Decode<'r, ClickHouse> + Type<ClickHouse>,
 {
     fn decode(value: ClickHouseValueRef<'r>) -> Result<Self, BoxDynError> {
-        value
-            .elements()?
-            .map(|element| {
-                let [element] = element?;
-                decode_nested(element)
-            })
-            .collect()
+        let elements = value.elements()?;
+        let mut items = Vec::with_capacity(elements.size_hint().0);
+        for element in elements {
+            let [element] = element?;
+            items.push(decode_nested(element)?);
+        }
+        Ok(items)
     }
 }
 

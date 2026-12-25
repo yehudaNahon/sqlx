@@ -9,7 +9,8 @@ use crate::row::Row;
 use crate::ClickHouseConnection;
 
 impl ClickHouseConnection {
-    /// Find the table of each column, if the server can analyze the query.
+    /// Find the table of each column, if the server can analyze the query. In a transaction, this does
+    /// nothing, because an error would roll back the transaction.
     pub(super) async fn resolve_origins(
         &mut self,
         query: &str,
@@ -19,7 +20,6 @@ impl ClickHouseConnection {
         let [query] = sql::split(&query)[..] else {
             return Ok(());
         };
-        // An error would roll back an open transaction.
         if sql::kind(query) != StatementKind::Select || self.inner.transaction.is_open() {
             return Ok(());
         }

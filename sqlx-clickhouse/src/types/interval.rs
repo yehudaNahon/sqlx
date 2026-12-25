@@ -24,21 +24,25 @@ pub enum ClickHouseIntervalUnit {
 }
 
 impl ClickHouseIntervalUnit {
+    /// All units, in the order of their codes in the binary encoding of types.
+    pub(crate) const ALL: [Self; 11] = [
+        Self::Nanosecond,
+        Self::Microsecond,
+        Self::Millisecond,
+        Self::Second,
+        Self::Minute,
+        Self::Hour,
+        Self::Day,
+        Self::Week,
+        Self::Month,
+        Self::Quarter,
+        Self::Year,
+    ];
+
     pub(crate) fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "Nanosecond" => Self::Nanosecond,
-            "Microsecond" => Self::Microsecond,
-            "Millisecond" => Self::Millisecond,
-            "Second" => Self::Second,
-            "Minute" => Self::Minute,
-            "Hour" => Self::Hour,
-            "Day" => Self::Day,
-            "Week" => Self::Week,
-            "Month" => Self::Month,
-            "Quarter" => Self::Quarter,
-            "Year" => Self::Year,
-            _ => return None,
-        })
+        Self::ALL
+            .into_iter()
+            .find(|unit| format!("{unit:?}") == name)
     }
 }
 

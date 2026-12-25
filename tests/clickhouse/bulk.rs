@@ -1,32 +1,13 @@
 use std::time::Duration;
 
 use futures_util::TryStreamExt;
-use sqlx::clickhouse::{ClickHouse, ClickHouseConnection, ClickHousePoolExt};
+use sqlx::clickhouse::{ClickHouse, ClickHousePoolExt};
 use sqlx::types::Json;
 use sqlx::{AssertSqlSafe, Connection, Error, Executor, Row};
 use sqlx_test::{new, pool};
 
-async fn create_table(conn: &mut ClickHouseConnection, columns: &str) -> anyhow::Result<String> {
-    let table = format!("bulk_{}", rand::random::<u64>());
-    conn.execute(AssertSqlSafe(format!(
-        "CREATE TABLE {table} ({columns}) ENGINE = MergeTree ORDER BY tuple()"
-    )))
-    .await?;
-    Ok(table)
-}
-
-async fn count(conn: &mut ClickHouseConnection, table: &str) -> anyhow::Result<u64> {
-    let sql = format!("SELECT count() FROM {table}");
-    Ok(sqlx::query_scalar(AssertSqlSafe(sql))
-        .fetch_one(conn)
-        .await?)
-}
-
-async fn drop_table(conn: &mut ClickHouseConnection, table: &str) -> anyhow::Result<()> {
-    conn.execute(AssertSqlSafe(format!("DROP TABLE {table}")))
-        .await?;
-    Ok(())
-}
+mod common;
+use common::{count, create_table, drop_table};
 
 #[sqlx_macros::test]
 async fn it_inserts_many_rows() -> anyhow::Result<()> {
@@ -103,9 +84,6 @@ async fn it_uses_the_types_of_the_columns() -> anyhow::Result<()> {
 #[sqlx_macros::test]
 async fn it_inserts_semi_structured_values() -> anyhow::Result<()> {
     let mut conn = new::<ClickHouse>().await?;
-    if conn.server_version() < (25, 8) {
-        return Ok(());
-    }
     let table = create_table(
         &mut conn,
         "id UInt8, a Dynamic, b JSON, c Variant(String, UInt64)",

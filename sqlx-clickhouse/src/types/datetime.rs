@@ -2,11 +2,9 @@
 
 use crate::encode::IsNull;
 use crate::error::BoxDynError;
-use crate::protocol::value::{nanos_per_tick, Value};
+use crate::protocol::value::{Value, NANOS_PER_SECOND};
 use crate::type_info::TypeKind;
-use crate::{ClickHouseArgumentBuffer, ClickHouseTypeInfo, ClickHouseValueRef};
-
-pub(crate) const NANOS_PER_SECOND: i128 = 1_000_000_000;
+use crate::{ClickHouseArgumentBuffer, ClickHouseTypeInfo};
 
 /// The range of `Date32`, from 1900-01-01 to 2299-12-31.
 const DAYS: std::ops::RangeInclusive<i64> = -25_567..=120_529;
@@ -28,14 +26,6 @@ pub(crate) fn encode_date(
         return Err("the date is out of the range of ClickHouse, 1900-01-01 to 2299-12-31".into());
     }
     buf.put(Value::Date(i32::try_from(days)?))
-}
-
-pub(crate) fn decode_date(value: &ClickHouseValueRef<'_>) -> Result<i32, BoxDynError> {
-    match value.kind() {
-        TypeKind::Date => Ok(u16::from_le_bytes(value.fixed()?).into()),
-        TypeKind::Date32 => Ok(i32::from_le_bytes(value.fixed()?)),
-        _ => Err(value.mismatch("a date")),
-    }
 }
 
 pub(crate) fn datetime_type() -> ClickHouseTypeInfo {
@@ -66,18 +56,6 @@ pub(crate) fn encode_datetime(
     buf.put(Value::DateTime(nanos))
 }
 
-pub(crate) fn decode_datetime(value: &ClickHouseValueRef<'_>) -> Result<i128, BoxDynError> {
-    match value.kind() {
-        TypeKind::DateTime { .. } => {
-            Ok(i128::from(u32::from_le_bytes(value.fixed()?)) * NANOS_PER_SECOND)
-        }
-        TypeKind::DateTime64 { precision, .. } => {
-            Ok(i128::from(i64::from_le_bytes(value.fixed()?)) * nanos_per_tick(*precision))
-        }
-        _ => Err(value.mismatch("a timestamp")),
-    }
-}
-
 pub(crate) fn time_type() -> ClickHouseTypeInfo {
     TypeKind::Time64 { precision: 9 }.into()
 }
@@ -95,15 +73,4 @@ pub(crate) fn encode_time(
         return Err("the duration is out of the range of ClickHouse, 999:59:59".into());
     }
     buf.put(Value::Time(nanos))
-}
-
-pub(crate) fn decode_time(value: &ClickHouseValueRef<'_>) -> Result<i64, BoxDynError> {
-    let nanos = match value.kind() {
-        TypeKind::Time => i128::from(i32::from_le_bytes(value.fixed()?)) * NANOS_PER_SECOND,
-        TypeKind::Time64 { precision } => {
-            i128::from(i64::from_le_bytes(value.fixed()?)) * nanos_per_tick(*precision)
-        }
-        _ => return Err(value.mismatch("a time")),
-    };
-    Ok(i64::try_from(nanos)?)
 }

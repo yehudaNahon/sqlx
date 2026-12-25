@@ -22,11 +22,11 @@ impl Encode<'_, ClickHouse> for f32 {
     }
 }
 
+/// `BFloat16` is the upper half of a `Float32`.
 impl Decode<'_, ClickHouse> for f32 {
     fn decode(value: ClickHouseValueRef<'_>) -> Result<Self, BoxDynError> {
         match value.kind() {
             TypeKind::Float { bytes: 2 } => {
-                // `BFloat16` is the upper half of a `Float32`.
                 let [low, high] = value.fixed()?;
                 Ok(f32::from_le_bytes([0, 0, low, high]))
             }

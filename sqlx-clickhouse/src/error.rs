@@ -6,7 +6,6 @@ pub(crate) use sqlx_core::error::*;
 /// An error returned from the ClickHouse server.
 pub struct ClickHouseDatabaseError {
     code: i32,
-    code_text: String,
     name: Option<String>,
     message: String,
 }
@@ -45,10 +44,8 @@ impl ClickHouseDatabaseError {
             None => (message, None),
         };
 
-        let code = code.unwrap_or_default();
         Self {
-            code,
-            code_text: code.to_string(),
+            code: code.unwrap_or_default(),
             name,
             message: message.to_owned(),
         }
@@ -94,7 +91,7 @@ impl DatabaseError for ClickHouseDatabaseError {
     }
 
     fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
-        (self.code != 0).then(|| self.code_text.as_str().into())
+        (self.code != 0).then(|| self.code.to_string().into())
     }
 
     fn as_error(&self) -> &(dyn StdError + Send + Sync + 'static) {
@@ -116,6 +113,14 @@ impl DatabaseError for ClickHouseDatabaseError {
             _ => ErrorKind::Other,
         }
     }
+}
+
+/// Get the numeric code of an error from the server.
+pub(crate) fn error_number(error: &Error) -> Option<i32> {
+    error
+        .as_database_error()?
+        .try_downcast_ref()
+        .map(ClickHouseDatabaseError::number)
 }
 
 pub(crate) mod error_codes {

@@ -7,7 +7,7 @@ use sqlx::clickhouse::types::{ClickHouseInterval, ClickHouseIntervalUnit};
 use sqlx::clickhouse::{ClickHouse, ClickHouseRow, ClickHouseValueRef};
 
 use sqlx::types::Text;
-use sqlx::{AssertSqlSafe, ClickHouseConnection, Executor, Row, TypeInfo, ValueRef};
+use sqlx::{AssertSqlSafe, ClickHouseConnection, Column, Executor, Row, TypeInfo, ValueRef};
 use sqlx_test::{new, test_decode_type, test_prepared_type, test_type};
 
 test_type!(null<Option<i16>>(ClickHouse,
@@ -465,9 +465,6 @@ async fn it_rejects_incompatible_types() -> anyhow::Result<()> {
 #[sqlx_macros::test]
 async fn it_decodes_dynamic_values() -> anyhow::Result<()> {
     let mut conn = new::<ClickHouse>().await?;
-    if conn.server_version() < (25, 3) {
-        return Ok(());
-    }
     let rows = conn
         .fetch_all(
             "SELECT arrayJoin([1::Int64::Dynamic, 'text'::Dynamic, NULL::Dynamic, \
@@ -496,9 +493,6 @@ async fn it_decodes_dynamic_values() -> anyhow::Result<()> {
 #[sqlx_macros::test]
 async fn it_keeps_the_types_of_dynamic_parameters() -> anyhow::Result<()> {
     let mut conn = new::<ClickHouse>().await?;
-    if conn.server_version() < (25, 3) {
-        return Ok(());
-    }
     let types: (String, String, String, String, Vec<String>) = sqlx::query_as(
         "SELECT dynamicType({a:Dynamic}), dynamicType({b:Dynamic}), \
                 toString(variantType({c:Variant(String, UInt64)})), \
@@ -536,9 +530,6 @@ async fn it_decodes_json_columns() -> anyhow::Result<()> {
     }
 
     let mut conn = new::<ClickHouse>().await?;
-    if conn.server_version() < (25, 8) {
-        return Ok(());
-    }
 
     let event = Event {
         id: 7,
@@ -549,7 +540,8 @@ async fn it_decodes_json_columns() -> anyhow::Result<()> {
         .bind(Json(&event))
         .fetch_one(&mut conn)
         .await?;
-    assert_eq!(row.columns_types(), ["JSON", "JSON", "Nullable(JSON)"]);
+    let types: Vec<_> = row.columns().iter().map(|c| c.type_info().name()).collect();
+    assert_eq!(types, ["JSON", "JSON", "Nullable(JSON)"]);
 
     let Json(decoded) = row.try_get::<Json<Event>, _>(0)?;
     assert_eq!(decoded.id, 7);
@@ -563,20 +555,6 @@ async fn it_decodes_json_columns() -> anyhow::Result<()> {
         "a"
     );
     Ok(())
-}
-
-trait ColumnTypes {
-    fn columns_types(&self) -> Vec<&str>;
-}
-
-impl ColumnTypes for ClickHouseRow {
-    fn columns_types(&self) -> Vec<&str> {
-        use sqlx::Column;
-        self.columns()
-            .iter()
-            .map(|column| column.type_info().name())
-            .collect()
-    }
 }
 
 #[sqlx_macros::test]

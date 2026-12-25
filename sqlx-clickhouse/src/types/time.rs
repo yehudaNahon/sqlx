@@ -33,9 +33,8 @@ impl Encode<'_, ClickHouse> for OffsetDateTime {
 
 impl Decode<'_, ClickHouse> for OffsetDateTime {
     fn decode(value: ClickHouseValueRef<'_>) -> Result<Self, BoxDynError> {
-        Ok(OffsetDateTime::from_unix_timestamp_nanos(decode_datetime(
-            &value,
-        )?)?)
+        let nanos = value.timestamp_nanos()?;
+        Ok(OffsetDateTime::from_unix_timestamp_nanos(nanos)?)
     }
 }
 
@@ -81,7 +80,7 @@ impl Encode<'_, ClickHouse> for Date {
 impl Decode<'_, ClickHouse> for Date {
     fn decode(value: ClickHouseValueRef<'_>) -> Result<Self, BoxDynError> {
         EPOCH
-            .checked_add(Duration::days(decode_date(&value)?.into()))
+            .checked_add(Duration::days(value.days()?.into()))
             .ok_or_else(|| "the date is out of range for `time::Date`".into())
     }
 }
@@ -130,6 +129,6 @@ impl Encode<'_, ClickHouse> for Duration {
 
 impl Decode<'_, ClickHouse> for Duration {
     fn decode(value: ClickHouseValueRef<'_>) -> Result<Self, BoxDynError> {
-        decode_time(&value).map(Duration::nanoseconds)
+        Ok(Duration::nanoseconds(value.time_nanos()?.try_into()?))
     }
 }

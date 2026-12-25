@@ -14,13 +14,13 @@ pub(crate) use sqlx_core::transaction::*;
 /// savepoints, so `begin()` in a transaction causes an error.
 pub struct ClickHouseTransactionManager;
 
-/// The state of the transaction of a connection.
+/// The state of the transaction of a connection. `rejected` is the number of nested transactions
+/// that `begin()` rejected. The guard of a rejected transaction also calls `start_rollback()`, which
+/// must not stop the outer transaction.
 #[derive(Debug, Default)]
 pub(crate) struct TransactionState {
     is_open: bool,
     needs_rollback: bool,
-    /// The number of nested transactions that `begin()` rejected. The guard of a rejected
-    /// transaction also calls `start_rollback()`, which must not stop the outer transaction.
     rejected: usize,
 }
 
@@ -51,6 +51,8 @@ impl TransactionState {
 impl TransactionManager for ClickHouseTransactionManager {
     type Database = ClickHouse;
 
+    /// Roll back a dropped transaction, and start a new one. The state changes before the request, so
+    /// that a rollback occurs if the caller drops this future.
     async fn begin(
         conn: &mut ClickHouseConnection,
         statement: Option<SqlStr>,
@@ -62,26 +64,24 @@ impl TransactionManager for ClickHouseTransactionManager {
                 None => err_protocol!("ClickHouse does not support nested transactions"),
             });
         }
-        // A previous transaction can still need its rollback.
         conn.inner.flush().await?;
-
-        // Set before the request, so that a rollback occurs if the caller drops this future.
         conn.inner.transaction.is_open = true;
         begin(conn, statement).await
     }
 
     async fn commit(conn: &mut ClickHouseConnection) -> Result<(), Error> {
         if Self::get_transaction_depth(conn) > 0 {
-            end(conn, "COMMIT").await?;
+            conn.inner
+                .execute(Query::new("COMMIT", StatementKind::Session))
+                .await?;
+            conn.inner.transaction.reset();
         }
         Ok(())
     }
 
     async fn rollback(conn: &mut ClickHouseConnection) -> Result<(), Error> {
-        if Self::get_transaction_depth(conn) > 0 {
-            end(conn, "ROLLBACK").await?;
-        }
-        Ok(())
+        conn.inner.transaction.abandon();
+        conn.inner.flush().await
     }
 
     fn start_rollback(conn: &mut ClickHouseConnection) {
@@ -113,13 +113,5 @@ async fn begin(conn: &mut ClickHouseConnection, statement: Option<SqlStr>) -> Re
             return Err(Error::BeginFailed);
         }
     }
-    Ok(())
-}
-
-async fn end(conn: &mut ClickHouseConnection, statement: &str) -> Result<(), Error> {
-    conn.inner
-        .execute(Query::new(statement, StatementKind::Session))
-        .await?;
-    conn.inner.transaction.reset();
     Ok(())
 }

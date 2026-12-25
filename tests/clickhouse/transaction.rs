@@ -5,6 +5,9 @@ use sqlx::{
 };
 use sqlx_test::{new, pool};
 
+mod common;
+use common::{count, create_table, drop_table};
+
 /// Returns `None` if the server does not have `allow_experimental_transactions`.
 async fn connect() -> anyhow::Result<Option<ClickHouseConnection>> {
     let mut conn = new::<ClickHouse>().await?;
@@ -16,33 +19,12 @@ async fn connect() -> anyhow::Result<Option<ClickHouseConnection>> {
     Ok(Some(conn))
 }
 
-async fn create_table(conn: &mut ClickHouseConnection) -> anyhow::Result<String> {
-    let table = format!("transaction_{}", rand::random::<u64>());
-    conn.execute(AssertSqlSafe(format!(
-        "CREATE TABLE {table} (id UInt64) ENGINE = MergeTree ORDER BY id"
-    )))
-    .await?;
-    Ok(table)
-}
-
 async fn insert(conn: &mut ClickHouseConnection, table: &str, id: u64) -> sqlx::Result<()> {
     sqlx::query(AssertSqlSafe(format!("INSERT INTO {table} VALUES (?)")))
         .bind(id)
         .execute(conn)
         .await
         .map(drop)
-}
-
-async fn count(conn: &mut ClickHouseConnection, table: &str) -> sqlx::Result<u64> {
-    sqlx::query_scalar(AssertSqlSafe(format!("SELECT count() FROM {table}")))
-        .fetch_one(conn)
-        .await
-}
-
-async fn drop_table(conn: &mut ClickHouseConnection, table: &str) -> anyhow::Result<()> {
-    conn.execute(AssertSqlSafe(format!("DROP TABLE {table}")))
-        .await?;
-    Ok(())
 }
 
 #[sqlx_macros::test]
@@ -76,7 +58,7 @@ async fn it_commits() -> anyhow::Result<()> {
         return Ok(());
     };
     let mut observer = new::<ClickHouse>().await?;
-    let table = create_table(&mut conn).await?;
+    let table = create_table(&mut conn, "id UInt64").await?;
 
     let mut tx = conn.begin().await?;
     assert!(tx.is_in_transaction());
@@ -99,7 +81,7 @@ async fn it_rolls_back() -> anyhow::Result<()> {
     let Some(mut conn) = connect().await? else {
         return Ok(());
     };
-    let table = create_table(&mut conn).await?;
+    let table = create_table(&mut conn, "id UInt64").await?;
 
     let mut tx = conn.begin().await?;
     insert(&mut tx, &table, 1).await?;
@@ -120,11 +102,20 @@ async fn it_rolls_back() -> anyhow::Result<()> {
     drop(tx);
     assert_eq!(count(&mut conn, &table).await?, 0);
 
-    // The same with a stream that is not complete.
-    let mut tx = conn.begin().await?;
-    insert(&mut tx, &table, 5).await?;
-    drop(tx.fetch("SELECT number FROM system.numbers"));
-    drop(tx);
+    // The same with a stream that does not end.
+    for is_explicit in [false, true] {
+        let mut tx = conn.begin().await?;
+        insert(&mut tx, &table, 5).await?;
+        tx.fetch("SELECT number FROM system.numbers")
+            .try_next()
+            .await?;
+        if is_explicit {
+            tx.rollback().await?;
+        } else {
+            drop(tx);
+        }
+        assert_eq!(count(&mut conn, &table).await?, 0);
+    }
     insert(&mut conn, &table, 6).await?;
     assert_eq!(count(&mut conn, &table).await?, 1);
     drop_table(&mut conn, &table).await
@@ -135,7 +126,7 @@ async fn it_begins_with_a_custom_statement() -> anyhow::Result<()> {
     let Some(mut conn) = connect().await? else {
         return Ok(());
     };
-    let table = create_table(&mut conn).await?;
+    let table = create_table(&mut conn, "id UInt64").await?;
     let mut tx = conn.begin_with("BEGIN TRANSACTION").await?;
     insert(&mut tx, &table, 1).await?;
     tx.commit().await?;
@@ -148,7 +139,7 @@ async fn it_rejects_nested_transactions() -> anyhow::Result<()> {
     let Some(mut conn) = connect().await? else {
         return Ok(());
     };
-    let table = create_table(&mut conn).await?;
+    let table = create_table(&mut conn, "id UInt64").await?;
 
     let mut tx = conn.begin().await?;
     insert(&mut tx, &table, 1).await?;
@@ -203,7 +194,7 @@ async fn it_works_with_bulk_inserts() -> anyhow::Result<()> {
     let Some(mut conn) = connect().await? else {
         return Ok(());
     };
-    let table = create_table(&mut conn).await?;
+    let table = create_table(&mut conn, "id UInt64").await?;
 
     for commit in [false, true] {
         let mut tx = conn.begin().await?;
@@ -229,7 +220,7 @@ async fn it_rolls_back_in_a_pool() -> anyhow::Result<()> {
     let Some(mut conn) = connect().await? else {
         return Ok(());
     };
-    let table = create_table(&mut conn).await?;
+    let table = create_table(&mut conn, "id UInt64").await?;
     let pool = pool::<ClickHouse>().await?;
 
     for id in 0..10 {
@@ -249,7 +240,7 @@ async fn it_continues_after_an_incomplete_result() -> anyhow::Result<()> {
     let Some(mut conn) = connect().await? else {
         return Ok(());
     };
-    let table = create_table(&mut conn).await?;
+    let table = create_table(&mut conn, "id UInt64").await?;
 
     let mut tx = conn.begin().await?;
     insert(&mut tx, &table, 1).await?;

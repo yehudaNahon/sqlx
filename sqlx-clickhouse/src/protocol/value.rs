@@ -1,18 +1,19 @@
-use std::borrow::Cow;
 use std::cmp;
 use std::io::Write;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use crate::protocol::integer;
+use crate::protocol::integer::{format_le, insert_point, write_digits, write_le};
 use crate::protocol::reader::{write_bytes, write_varint};
 use crate::protocol::{binary_type, sql};
 use crate::type_info::{decimal_bytes, ClickHouseTypeInfo, TypeKind};
 use crate::types::ClickHouseIntervalUnit;
 
-const NANOS_PER_SECOND: i128 = 1_000_000_000;
+pub(crate) const NANOS_PER_SECOND: i128 = 1_000_000_000;
 const SECONDS_PER_DAY: i64 = 86_400;
 
 /// A value to send to the server, independent of the type that the server expects.
+///
+/// Times are in days or nanoseconds, since the Unix epoch for a date or a timestamp.
 #[cfg_attr(
     not(all(feature = "uuid", any(feature = "chrono", feature = "time"))),
     allow(dead_code)
@@ -21,14 +22,8 @@ const SECONDS_PER_DAY: i64 = 86_400;
 pub(crate) enum Value {
     Null,
     Bool(bool),
-    Int {
-        value: i128,
-        bytes: usize,
-    },
-    UInt {
-        value: u128,
-        bytes: usize,
-    },
+    Int { value: i128, bytes: usize },
+    UInt { value: u128, bytes: usize },
     Float32(f32),
     Float64(f64),
     Decimal(DecimalText),
@@ -36,23 +31,20 @@ pub(crate) enum Value {
     Uuid(u128),
     Ipv4(Ipv4Addr),
     Ipv6(Ipv6Addr),
-    /// Days since the Unix epoch.
     Date(i32),
-    /// Nanoseconds since the Unix epoch.
     DateTime(i128),
-    /// Nanoseconds.
     Time(i128),
     Interval(i64, ClickHouseIntervalUnit),
     Array(Vec<Value>),
     Map(Vec<(Value, Value)>),
-    /// The names are those of the fields of a struct.
     Tuple(Vec<(Option<&'static str>, Value)>),
 }
 
 /// The reason why the driver cannot convert a value to a type.
+///
+/// After a `Mismatch`, the server can still have the conversion.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ConvertError {
-    /// The driver does not have this conversion, but the server can have it.
     #[error("{0}")]
     Mismatch(String),
 
@@ -69,7 +61,7 @@ pub(crate) struct DecimalText {
 
 impl DecimalText {
     pub(crate) fn text(&self) -> String {
-        integer::insert_point(&self.digits, self.scale)
+        insert_point(&self.digits, self.scale)
     }
 
     fn whole_digits(&self) -> u32 {
@@ -80,31 +72,27 @@ impl DecimalText {
     }
 
     /// Get the digits for a different scale, without a loss of precision.
-    fn rescale(&self, scale: u32) -> Option<Cow<'_, str>> {
+    fn rescale(&self, scale: u32) -> Option<String> {
         if self.digits.trim_start_matches(['-', '0']).is_empty() {
             return Some("0".into());
         }
         if let Some(extra) = scale.checked_sub(self.scale) {
-            let zeros = usize::try_from(extra).ok()?;
-            return Some(format!("{}{}", self.digits, "0".repeat(zeros)).into());
+            return Some(format!("{}{}", self.digits, "0".repeat(extra as usize)));
         }
-        let excess = usize::try_from(self.scale - scale).ok()?;
+        let excess = (self.scale - scale) as usize;
         let (kept, dropped) = self
             .digits
             .split_at_checked(self.digits.len().checked_sub(excess)?)?;
-        dropped
-            .bytes()
-            .all(|b| b == b'0')
-            .then(|| kept.to_owned().into())
+        dropped.bytes().all(|b| b == b'0').then(|| kept.to_owned())
     }
 }
 
 /// How the text of a value is used in a statement.
+///
+/// The operand of a `CAST` cannot contain the text of a `Map`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TextFormat {
-    /// The value of a query parameter.
     Parameter,
-    /// The operand of a `CAST`, which does not accept the text of a `Map`.
     Cast,
 }
 
@@ -158,17 +146,16 @@ impl Value {
         format: TextFormat,
         out: &mut Vec<u8>,
     ) {
-        self.write_text_nested(ty.non_null(), format, false, out);
+        self.write_text_nested(ty.non_null().kind(), format, false, out);
     }
 
     fn write_text_nested(
         &self,
-        ty: &ClickHouseTypeInfo,
+        kind: &TypeKind,
         format: TextFormat,
         nested: bool,
         out: &mut Vec<u8>,
     ) {
-        let kind = ty.kind();
         let quoted = |text: &[u8], out: &mut Vec<u8>| {
             if nested {
                 sql::write_string_literal(text, out);
@@ -180,7 +167,6 @@ impl Value {
             TypeKind::String => quoted(text, out),
             _ => out.extend_from_slice(text),
         };
-        let any = ClickHouseTypeInfo::from(TypeKind::Opaque);
 
         match self {
             Self::Null => out.extend_from_slice(b"NULL"),
@@ -195,16 +181,10 @@ impl Value {
             }
             Self::Int { value, .. } => quoted_if_string(value.to_string().as_bytes(), out),
             Self::UInt { value, .. } => quoted_if_string(value.to_string().as_bytes(), out),
-            Self::Interval(value, unit) => match kind {
-                // The server rejects this text, because the type does not have the correct unit.
-                TypeKind::Interval(expected) if unit != expected => {
-                    write_display(out, format_args!("{value} {unit:?}"));
-                }
-                _ => write_display(out, value),
-            },
+            Self::Interval(value, _) => write_display(out, value),
             Self::Float32(value) => quoted_if_string(format_float(*value).as_bytes(), out),
             Self::Float64(value) => quoted_if_string(format_float(*value).as_bytes(), out),
-            Self::Decimal(value) => quoted_if_string(value.text().to_string().as_bytes(), out),
+            Self::Decimal(value) => quoted_if_string(value.text().as_bytes(), out),
             Self::Bytes(value) => match kind {
                 TypeKind::Array(_) => write_list(out, "[]", value, write_display),
                 _ => quoted(value, out),
@@ -218,20 +198,20 @@ impl Value {
             Self::Array(items) => {
                 if let TypeKind::Map(..) = kind {
                     if let Some(entries) = pairs(items) {
-                        return write_map(&entries, ty, format, out);
+                        return write_map(&entries, kind, format, out);
                     }
                 }
                 let element = match kind {
-                    TypeKind::Array(element) => element,
-                    _ => &any,
+                    TypeKind::Array(element) => element.non_null().kind(),
+                    _ => &TypeKind::Opaque,
                 };
                 write_list(out, "[]", items, |out, item| {
-                    item.write_text_nested(element.non_null(), format, true, out)
+                    item.write_text_nested(element, format, true, out)
                 });
             }
             Self::Map(entries) => {
                 let entries: Vec<_> = entries.iter().map(|(k, v)| (k, v)).collect();
-                write_map(&entries, ty, format, out)
+                write_map(&entries, kind, format, out)
             }
             Self::Tuple(items) => {
                 let fields: &[_] = match kind {
@@ -239,9 +219,11 @@ impl Value {
                     _ => &[],
                 };
                 write_list(out, "()", 0..items.len(), |out, i| {
-                    let ty = fields.get(i).map_or(&any, |(_, ty)| ty);
+                    let kind = fields
+                        .get(i)
+                        .map_or(&TypeKind::Opaque, |(_, ty)| ty.non_null().kind());
                     let item = tuple_item(items, fields, i).unwrap_or(&Self::Null);
-                    item.write_text_nested(ty.non_null(), format, true, out)
+                    item.write_text_nested(kind, format, true, out)
                 });
             }
         }
@@ -291,40 +273,41 @@ impl Value {
 
             (Self::Bool(value), TypeKind::Bool) => out.push(u8::from(*value)),
             (Self::Bool(value), TypeKind::Int { signed, bytes }) => {
-                write_int(out, &u8::from(*value).to_string(), *signed, *bytes)
-                    .ok_or_else(overflow)?;
+                write_le(out, &[u8::from(*value)], false, *signed, *bytes).ok_or_else(overflow)?;
             }
             (Self::Int { .. } | Self::UInt { .. }, kind) => {
-                let digits = match self {
-                    Self::Int { value, .. } => value.to_string(),
-                    Self::UInt { value, .. } => value.to_string(),
+                let (integer, is_negative) = match self {
+                    Self::Int { value, .. } => (value.to_le_bytes(), *value < 0),
+                    Self::UInt { value, .. } => (value.to_le_bytes(), false),
                     _ => unreachable!(),
                 };
+                let mut write = |signed, bytes| {
+                    write_le(out, &integer, is_negative, signed, bytes).ok_or_else(overflow)
+                };
                 match kind {
-                    TypeKind::Int { signed, bytes } => {
-                        write_int(out, &digits, *signed, *bytes).ok_or_else(overflow)?;
-                    }
-                    TypeKind::Bool if matches!(&*digits, "0" | "1") => {
-                        out.extend(digits.bytes().map(|b| b - b'0'));
+                    TypeKind::Int { signed, bytes } => write(*signed, *bytes)?,
+                    TypeKind::Bool if matches!(u128::from_le_bytes(integer), 0 | 1) => {
+                        write(false, 1)?;
                     }
                     TypeKind::Enum { bytes, variants } => {
-                        let known = variants
-                            .iter()
-                            .any(|(_, value)| value.to_string() == digits);
-                        if !known {
+                        let is_known = variants.iter().any(|(_, known)| {
+                            i128::from(*known).to_le_bytes() == integer
+                                && (*known < 0) == is_negative
+                        });
+                        if !is_known {
                             return Err(ConvertError::Invalid(format!(
-                                "`{ty}` does not have the value {digits}"
+                                "`{ty}` does not have the value {}",
+                                format_le(&integer, is_negative)
                             )));
                         }
-                        write_int(out, &digits, true, *bytes).ok_or_else(overflow)?;
+                        write(true, *bytes)?;
                     }
                     TypeKind::Decimal { .. } => {
+                        let digits = format_le(&integer, is_negative);
                         let value = DecimalText { digits, scale: 0 };
                         Self::Decimal(value).write_binary(ty, out)?;
                     }
-                    TypeKind::Interval(_) => {
-                        write_int(out, &digits, true, 8).ok_or_else(overflow)?;
-                    }
+                    TypeKind::Interval(_) => write(true, 8)?,
                     _ => return Err(mismatch()),
                 }
             }
@@ -341,15 +324,14 @@ impl Value {
                         value.text()
                     ))
                 })?;
-                let max_len = usize::try_from(*precision).unwrap_or(usize::MAX);
-                if digits.trim_start_matches(['-', '0']).len() > max_len {
+                if digits.trim_start_matches(['-', '0']).len() > *precision as usize {
                     return Err(overflow());
                 }
-                write_int(out, &digits, true, decimal_bytes(*precision)).ok_or_else(overflow)?;
+                write_digits(out, &digits, true, decimal_bytes(*precision)).ok_or_else(overflow)?;
             }
             (Self::Decimal(value), TypeKind::Int { signed, bytes }) => {
                 let digits = value.rescale(0).ok_or_else(mismatch)?;
-                write_int(out, &digits, *signed, *bytes).ok_or_else(overflow)?;
+                write_digits(out, &digits, *signed, *bytes).ok_or_else(overflow)?;
             }
             (Self::Bytes(value), kind) => match kind {
                 TypeKind::String | TypeKind::Json => write_bytes(out, value),
@@ -411,17 +393,21 @@ impl Value {
             (Self::Interval(value, unit), TypeKind::Interval(expected)) if unit == expected => {
                 out.extend_from_slice(&value.to_le_bytes());
             }
+            (Self::Interval(_, unit), TypeKind::Interval(_)) => {
+                return Err(ConvertError::Invalid(format!(
+                    "`{ty}` cannot hold an interval with the unit `{unit:?}`"
+                )));
+            }
             (Self::Array(items), TypeKind::Array(element)) => {
                 write_varint(out, items.len());
                 write_binary_items(items.iter().map(|item| (item, element)), out)?;
             }
-            (Self::Array(items), TypeKind::Map(..)) => {
-                let entries = pairs(items).ok_or_else(mismatch)?;
-                write_binary_map(&entries, ty, out)?;
+            (Self::Array(items), TypeKind::Map(key, value)) => {
+                write_binary_map(&pairs(items).ok_or_else(mismatch)?, key, value, out)?;
             }
-            (Self::Map(entries), TypeKind::Map(..)) => {
+            (Self::Map(entries), TypeKind::Map(key, value)) => {
                 let entries: Vec<_> = entries.iter().map(|(k, v)| (k, v)).collect();
-                write_binary_map(&entries, ty, out)?;
+                write_binary_map(&entries, key, value, out)?;
             }
             (Self::Tuple(items), TypeKind::Tuple(fields)) if items.len() == fields.len() => {
                 let items = fields
@@ -544,6 +530,7 @@ fn map_elements(
                 .unzip();
             TypeKind::Map(f(key, &keys), f(value, &items)).into()
         }
+        TypeKind::Nullable(inner) => TypeKind::Nullable(f(inner, values)).into(),
         TypeKind::Tuple(fields) => TypeKind::Tuple(
             fields
                 .iter()
@@ -565,6 +552,14 @@ fn map_elements(
     }
 }
 
+/// Replace `ty` or the types inside it, where `f` returns a type.
+fn replace(
+    ty: &ClickHouseTypeInfo,
+    f: &dyn Fn(&ClickHouseTypeInfo) -> Option<ClickHouseTypeInfo>,
+) -> ClickHouseTypeInfo {
+    f(ty).unwrap_or_else(|| map_elements(ty, &[], &|ty, _| replace(ty, f)))
+}
+
 fn timestamps<'a>(values: &'a [&Value]) -> impl Iterator<Item = i128> + 'a {
     values.iter().filter_map(|value| match value {
         Value::DateTime(nanos) => Some(*nanos),
@@ -584,7 +579,6 @@ fn exact_datetime_type(values: &[&Value]) -> ClickHouseTypeInfo {
 pub(crate) fn lower_precision(ty: &ClickHouseTypeInfo, values: &[&Value]) -> ClickHouseTypeInfo {
     match ty.kind() {
         TypeKind::DateTime64 { precision: 9, .. } => exact_datetime_type(values),
-        TypeKind::Nullable(inner) => TypeKind::Nullable(lower_precision(inner, values)).into(),
         _ => map_elements(ty, values, &lower_precision),
     }
 }
@@ -599,14 +593,14 @@ pub(crate) fn with_utc(ty: &ClickHouseTypeInfo, values: &[&Value]) -> ClickHouse
         TypeKind::DateTime64 { precision, .. } if timestamps(values).next().is_some() => {
             ClickHouseTypeInfo::datetime64_utc(*precision)
         }
-        TypeKind::Nullable(inner) => TypeKind::Nullable(with_utc(inner, values)).into(),
         _ => map_elements(ty, values, &with_utc),
     }
 }
 
 /// Get the types of the conversions from the text of `value` to `ty`.
 ///
-/// If `floats_as_strings` is set, the text of a floating-point number has the type `String` first.
+/// The server infers the type of a `Dynamic` value from its text, so its actual type is first. With
+/// `floats_as_strings`, a `String` precedes a float, which the server does not parse exactly.
 pub(crate) fn conversions(
     ty: &ClickHouseTypeInfo,
     value: &Value,
@@ -614,17 +608,14 @@ pub(crate) fn conversions(
 ) -> Vec<ClickHouseTypeInfo> {
     let mut types = vec![ty.clone()];
 
-    // The server infers a type from the text of a `Dynamic` or `Variant` value, so that the string
-    // `"5"` would become a number. To prevent this, the text has the actual type of the value.
     if ty.contains(&|kind| matches!(kind, TypeKind::Dynamic | TypeKind::Variant(_))) {
-        // `CAST` from a string also infers the type, except if the `Variant` has only one type.
         types.push(actual_type(ty, &[value], &|ty| {
             TypeKind::Variant(vec![ty.clone()]).into()
         }));
         types.push(actual_type(ty, &[value], &ClickHouseTypeInfo::clone));
     }
     if floats_as_strings {
-        types.push(types[types.len() - 1].replace(&|ty| match ty.kind() {
+        types.push(replace(&types[types.len() - 1], &|ty| match ty.kind() {
             TypeKind::Float { .. } => Some(TypeKind::String.into()),
             _ => None,
         }));
@@ -741,31 +732,25 @@ fn write_list<T>(
     out.extend_from_slice(close.as_bytes());
 }
 
-fn write_map(
-    entries: &[(&Value, &Value)],
-    ty: &ClickHouseTypeInfo,
-    format: TextFormat,
-    out: &mut Vec<u8>,
-) {
-    let any = ClickHouseTypeInfo::from(TypeKind::Opaque);
-    let (key_type, value_type) = match ty.kind() {
-        TypeKind::Map(key, value) => (key.non_null(), value.non_null()),
-        _ => (&any, &any),
+fn write_map(entries: &[(&Value, &Value)], kind: &TypeKind, format: TextFormat, out: &mut Vec<u8>) {
+    let (key_kind, value_kind) = match kind {
+        TypeKind::Map(key, value) => (key.non_null().kind(), value.non_null().kind()),
+        _ => (&TypeKind::Opaque, &TypeKind::Opaque),
     };
     match format {
         TextFormat::Parameter => write_list(out, "{}", entries, |out, (key, value)| {
-            key.write_text_nested(key_type, format, true, out);
+            key.write_text_nested(key_kind, format, true, out);
             out.push(b':');
-            value.write_text_nested(value_type, format, true, out);
+            value.write_text_nested(value_kind, format, true, out);
         }),
         TextFormat::Cast => {
             out.push(b'(');
             write_list(out, "[]", entries, |out, (key, _)| {
-                key.write_text_nested(key_type, format, true, out)
+                key.write_text_nested(key_kind, format, true, out)
             });
             out.push(b',');
             write_list(out, "[]", entries, |out, (_, value)| {
-                value.write_text_nested(value_type, format, true, out)
+                value.write_text_nested(value_kind, format, true, out)
             });
             out.push(b')');
         }
@@ -774,12 +759,10 @@ fn write_map(
 
 fn write_binary_map(
     entries: &[(&Value, &Value)],
-    ty: &ClickHouseTypeInfo,
+    key_type: &ClickHouseTypeInfo,
+    value_type: &ClickHouseTypeInfo,
     out: &mut Vec<u8>,
 ) -> Result<(), ConvertError> {
-    let TypeKind::Map(key_type, value_type) = ty.kind() else {
-        return Err(ConvertError::Mismatch(format!("`{ty}` is not a map")));
-    };
     write_varint(out, entries.len());
     let items = entries
         .iter()
@@ -804,11 +787,10 @@ fn write_binary_items<'a>(
 
 /// Replace each `Map` by a tuple of arrays, which `CAST` can parse from text and convert to a map.
 pub(crate) fn without_maps(ty: &ClickHouseTypeInfo) -> ClickHouseTypeInfo {
-    ty.replace(&|ty| match ty.kind() {
-        TypeKind::Map(key, value) => {
-            let fields = [key, value].map(|ty| (None, ClickHouseTypeInfo::array(without_maps(ty))));
-            Some(TypeKind::Tuple(fields.into()).into())
-        }
+    replace(ty, &|ty| match ty.kind() {
+        TypeKind::Map(key, value) => Some(ClickHouseTypeInfo::tuple(
+            [key, value].map(|ty| ClickHouseTypeInfo::array(without_maps(ty))),
+        )),
         _ => None,
     })
 }
@@ -825,11 +807,6 @@ fn write_binary_float(out: &mut Vec<u8>, value: f64, bytes: usize) {
         4 => out.extend_from_slice(&(value as f32).to_le_bytes()),
         _ => out.extend_from_slice(&value.to_le_bytes()),
     }
-}
-
-fn write_int(out: &mut Vec<u8>, digits: &str, signed: bool, bytes: usize) -> Option<()> {
-    out.extend(integer::parse_le(digits, signed, bytes)?);
-    Some(())
 }
 
 pub(crate) fn format_uuid(value: u128) -> String {
@@ -871,14 +848,16 @@ pub(crate) fn format_date(days: i64) -> String {
 }
 
 fn format_fraction(nanos: i128, precision: u32) -> String {
-    let digits = usize::try_from(cmp::min(precision, 9)).unwrap_or_default();
-    if digits == 0 {
+    if precision == 0 {
         return String::new();
     }
-    format!(".{}", &format!("{nanos:09}")[..digits])
+    format!(".{}", &format!("{nanos:09}")[..precision as usize])
 }
 
 /// Format a timestamp so that the time zones of the server and the session do not change it.
+///
+/// The text of a negative timestamp has a negative fraction. The server reads a positive number
+/// with fewer than 10 digits as a year or a compact date.
 fn format_datetime(nanos: i128, target: &TypeKind) -> String {
     let (precision, timezone) = match target {
         TypeKind::DateTime { timezone } => (0, timezone.as_deref()),
@@ -893,13 +872,10 @@ fn format_datetime(nanos: i128, target: &TypeKind) -> String {
         return format_utc(nanos, precision);
     }
 
-    // Truncate before the split into a sign and a magnitude, because the text of a negative
-    // timestamp has a negative fraction.
     let tick = nanos_per_tick(precision);
     let nanos = nanos.div_euclid(tick) * tick;
     let sign = if nanos < 0 { "-" } else { "" };
     let magnitude = nanos.abs();
-    // The server reads fewer than 10 digits as a year or a compact date.
     let width = if nanos < 0 { 1 } else { 10 };
     format!(
         "{sign}{:0width$}{}",
@@ -994,10 +970,12 @@ mod tests {
         assert!(check(int(255), "UInt8"));
         assert!(!check(int(256), "UInt8"));
         assert!(!check(Value::Null, "String"));
+        let hours = Value::Interval(5, ClickHouseIntervalUnit::Hour);
+        assert!(check(hours.clone(), "IntervalHour"));
+        assert!(!check(hours, "IntervalDay"));
 
-        // An item that the server must convert does not hide one that is out of range.
-        let items = Value::Array(vec![bytes("1"), int(-1)]);
-        assert!(!check(items, "Array(UInt8)"));
+        let convertible_and_invalid = Value::Array(vec![bytes("1"), int(-1)]);
+        assert!(!check(convertible_and_invalid, "Array(UInt8)"));
     }
 
     #[test]

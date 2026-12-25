@@ -30,7 +30,7 @@ async fn it_connects() -> anyhow::Result<()> {
         .fetch_one(&mut conn)
         .await?;
     assert_eq!((database.as_str(), one), ("sqlx", 1));
-    assert!(conn.server_version() >= (24, 8));
+    assert!(conn.server_version() >= (25, 8));
 
     conn.close().await?;
     Ok(())
@@ -360,6 +360,7 @@ async fn it_keeps_session_state() -> anyhow::Result<()> {
         .await?;
     assert_eq!(result.rows_affected(), 2);
     conn.execute("USE system").await?;
+    conn.shrink_buffers();
     let (database, sum): (String, u64) =
         sqlx::query_as("SELECT currentDatabase(), sum(a) FROM session_test")
             .fetch_one(&mut conn)
@@ -387,16 +388,14 @@ async fn it_cancels_queries_when_dropped() -> anyhow::Result<()> {
         let tag = format!("sqlx_dropped_{}", rand::random::<u64>());
 
         let start = Instant::now();
-        // The older servers send the result after the end of the query.
-        if conn.server_version() >= (25, 8) {
-            let mut rows = conn.fetch(AssertSqlSafe(format!(
-                "SELECT number, '{tag}' FROM system.numbers"
-            )));
-            for expected in 0..10_u64 {
-                let row = rows.try_next().await?.unwrap();
-                assert_eq!(row.get::<u64, _>(0), expected);
-            }
+        let mut rows = conn.fetch(AssertSqlSafe(format!(
+            "SELECT number, '{tag}' FROM system.numbers"
+        )));
+        for expected in 0..10_u64 {
+            let row = rows.try_next().await?.unwrap();
+            assert_eq!(row.get::<u64, _>(0), expected);
         }
+        drop(rows);
 
         // This query does not send any data before it is dropped.
         let slow = AssertSqlSafe(format!(
@@ -529,10 +528,6 @@ async fn it_counts_inserted_rows() -> anyhow::Result<()> {
             .setting("wait_for_async_insert", "1")
             .connect()
             .await?;
-        // An asynchronous insert with parameters fails on the older servers.
-        if async_insert == "1" && conn.server_version() < (25, 8) {
-            continue;
-        }
         let table = format!("counted_{}", rand::random::<u64>());
         conn.execute(AssertSqlSafe(format!(
             "CREATE TABLE {table} (a UInt64, b String) ENGINE = MergeTree ORDER BY a"
@@ -573,9 +568,6 @@ async fn it_counts_inserted_rows() -> anyhow::Result<()> {
 #[sqlx_macros::test]
 async fn it_inserts_parameters_into_dynamic_columns() -> anyhow::Result<()> {
     let mut conn = new::<ClickHouse>().await?;
-    if conn.server_version() < (25, 8) {
-        return Ok(());
-    }
     conn.execute("CREATE TEMPORARY TABLE dynamic_test (a UInt8, b Dynamic, c JSON)")
         .await?;
     sqlx::query("INSERT INTO dynamic_test VALUES (?, ?, ?), (?, {text:Dynamic}, ?)")
@@ -882,9 +874,6 @@ async fn it_rejects_rows_without_data() -> anyhow::Result<()> {
 #[sqlx_macros::test]
 async fn it_reports_json_that_it_cannot_decode() -> anyhow::Result<()> {
     let mut conn = options().username("read_only").connect().await?;
-    if conn.server_version() < (25, 8) {
-        return Ok(());
-    }
     for ty in ["JSON", "Dynamic", "Array(Dynamic)"] {
         let value = match ty {
             "Array(Dynamic)" => "[CAST('{\"a\": 1}', 'JSON')::Dynamic]",

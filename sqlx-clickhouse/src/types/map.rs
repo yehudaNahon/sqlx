@@ -22,22 +22,21 @@ fn compatible<K: Type<ClickHouse>, V: Type<ClickHouse>>(ty: &ClickHouseTypeInfo)
 }
 
 fn encode<'q, 'a, K, V>(
-    entries: impl Iterator<Item = (&'a K, &'a V)>,
+    entries: impl ExactSizeIterator<Item = (&'a K, &'a V)>,
     buf: &mut ClickHouseArgumentBuffer,
 ) -> Result<IsNull, BoxDynError>
 where
     K: Encode<'q, ClickHouse> + 'a,
     V: Encode<'q, ClickHouse> + 'a,
 {
-    let entries: Result<_, BoxDynError> = entries
-        .map(|(key, value)| {
-            Ok((
-                ClickHouseArgumentBuffer::encode(key)?,
-                ClickHouseArgumentBuffer::encode(value)?,
-            ))
-        })
-        .collect();
-    buf.put(Value::Map(entries?))
+    let mut items = Vec::with_capacity(entries.len());
+    for (key, value) in entries {
+        items.push((
+            ClickHouseArgumentBuffer::encode(key)?,
+            ClickHouseArgumentBuffer::encode(value)?,
+        ));
+    }
+    buf.put(Value::Map(items))
 }
 
 fn decode<'r, K, V, M>(value: &ClickHouseValueRef<'r>) -> Result<M, BoxDynError>
@@ -46,13 +45,13 @@ where
     V: Decode<'r, ClickHouse> + Type<ClickHouse>,
     M: FromIterator<(K, V)>,
 {
-    value
-        .entries()?
-        .map(|entry| {
-            let [key, value] = entry?;
-            Ok((decode_nested(key)?, decode_nested(value)?))
-        })
-        .collect()
+    let entries = value.entries()?;
+    let mut items = Vec::with_capacity(entries.size_hint().0);
+    for entry in entries {
+        let [key, value] = entry?;
+        items.push((decode_nested(key)?, decode_nested(value)?));
+    }
+    Ok(items.into_iter().collect())
 }
 
 impl<K, V, S> ClickHouseHasArrayType for HashMap<K, V, S> {}
