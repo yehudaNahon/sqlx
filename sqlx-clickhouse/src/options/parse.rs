@@ -1,8 +1,8 @@
 use std::str::FromStr;
 
-use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use sqlx_core::common::is_truthy_bool;
 use sqlx_core::net::tls::{self, CertificateInput};
+use sqlx_core::percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use sqlx_core::Url;
 
 use crate::error::Error;

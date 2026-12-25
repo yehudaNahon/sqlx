@@ -22,12 +22,6 @@ pub(crate) enum Token<'a> {
     Other,
 }
 
-impl Token<'_> {
-    pub(crate) fn is_word(&self, word: &str) -> bool {
-        matches!(self, Token::Word(w) if w.eq_ignore_ascii_case(word))
-    }
-}
-
 /// An iterator over the tokens of a query. It skips white space and comments.
 pub(crate) struct Tokens<'a> {
     sql: &'a str,

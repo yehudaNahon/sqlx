@@ -1,4 +1,4 @@
-use crate::type_info::{ClickHouseTypeInfo, TypeKind};
+use crate::type_info::{ClickHouseTypeInfo, TypeKind, MAX_DECIMAL_PRECISION};
 use crate::types::ClickHouseIntervalUnit;
 
 /// The deepest nesting of types that the driver accepts.
@@ -245,7 +245,7 @@ impl<'a> Parser<'a> {
                         "Decimal64" => 18,
                         "Decimal128" => 38,
                         "Decimal256" => 76,
-                        _ => 153,
+                        _ => MAX_DECIMAL_PRECISION,
                     },
                     scale: self.number()?,
                 }

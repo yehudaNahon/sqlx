@@ -5,7 +5,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use crate::protocol::integer::{format_le, insert_point, write_digits, write_le};
 use crate::protocol::reader::{write_bytes, write_varint};
 use crate::protocol::{binary_type, sql};
-use crate::type_info::{decimal_bytes, ClickHouseTypeInfo, TypeKind};
+use crate::type_info::{decimal_bytes, ClickHouseTypeInfo, TypeKind, MAX_DECIMAL_PRECISION};
 use crate::types::ClickHouseIntervalUnit;
 
 pub(crate) const NANOS_PER_SECOND: i128 = 1_000_000_000;
@@ -487,9 +487,6 @@ pub(crate) fn refine(ty: &ClickHouseTypeInfo, values: &[&Value]) -> ClickHouseTy
                 _ => None,
             })
             .unwrap_or_else(|| ty.clone()),
-        TypeKind::Nullable(inner) => {
-            return TypeKind::Nullable(refine_non_null(inner, values)).into()
-        }
         _ => map_elements(ty, values, &refine),
     };
 
@@ -530,7 +527,14 @@ fn map_elements(
                 .unzip();
             TypeKind::Map(f(key, &keys), f(value, &items)).into()
         }
-        TypeKind::Nullable(inner) => TypeKind::Nullable(f(inner, values)).into(),
+        TypeKind::Nullable(inner) => {
+            let values: Vec<_> = values
+                .iter()
+                .copied()
+                .filter(|value| **value != Value::Null)
+                .collect();
+            TypeKind::Nullable(f(inner, &values)).into()
+        }
         TypeKind::Tuple(fields) => TypeKind::Tuple(
             fields
                 .iter()
@@ -658,20 +662,11 @@ fn actual_type(
     }
 }
 
-fn refine_non_null(ty: &ClickHouseTypeInfo, values: &[&Value]) -> ClickHouseTypeInfo {
-    let values: Vec<_> = values
-        .iter()
-        .copied()
-        .filter(|value| **value != Value::Null)
-        .collect();
-    refine(ty, &values)
-}
-
 fn decimal_type(whole: u32, scale: u32) -> ClickHouseTypeInfo {
     let precision = match whole.saturating_add(scale) {
         0..=38 => 38,
         39..=76 => 76,
-        _ => 153,
+        _ => MAX_DECIMAL_PRECISION,
     };
     TypeKind::Decimal { precision, scale }.into()
 }

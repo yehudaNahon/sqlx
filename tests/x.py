@@ -239,8 +239,7 @@ run(
 )
 
 run(
-    "cargo test -p sqlx-clickhouse --lib "
-    "--features any,json,migrate,offline,bigdecimal,rust_decimal,chrono,time,uuid,_tls-rustls",
+    "cargo test -p sqlx-clickhouse --lib --all-features",
     comment="unit test sqlx-clickhouse",
     tag="unit_clickhouse",
 )

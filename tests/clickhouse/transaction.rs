@@ -8,17 +8,6 @@ use sqlx_test::{new, pool};
 mod common;
 use common::{count, create_table, drop_table};
 
-/// Returns `None` if the server does not have `allow_experimental_transactions`.
-async fn connect() -> anyhow::Result<Option<ClickHouseConnection>> {
-    let mut conn = new::<ClickHouse>().await?;
-    match conn.begin().await {
-        Ok(tx) => tx.rollback().await?,
-        Err(Error::Database(error)) if error.code().as_deref() == Some("48") => return Ok(None),
-        Err(error) => return Err(error.into()),
-    }
-    Ok(Some(conn))
-}
-
 async fn insert(conn: &mut ClickHouseConnection, table: &str, id: u64) -> sqlx::Result<()> {
     sqlx::query(AssertSqlSafe(format!("INSERT INTO {table} VALUES (?)")))
         .bind(id)
@@ -30,33 +19,19 @@ async fn insert(conn: &mut ClickHouseConnection, table: &str, id: u64) -> sqlx::
 #[sqlx_macros::test]
 async fn it_works_after_begin_failed() -> anyhow::Result<()> {
     let mut conn = new::<ClickHouse>().await?;
-    let is_supported = match conn.begin().await {
-        Ok(tx) => {
-            tx.rollback().await?;
-            true
-        }
-        Err(error) => {
-            assert!(error.as_database_error().is_some(), "{error:?}");
-            false
-        }
-    };
-
     let error = conn.begin_with("SELECT 1").await.unwrap_err();
     assert!(matches!(error, Error::BeginFailed), "{error:?}");
     assert!(!conn.is_in_transaction());
     let one: u8 = sqlx::query_scalar("SELECT 1").fetch_one(&mut conn).await?;
     assert_eq!(one, 1);
 
-    assert_eq!(conn.begin().await.is_ok(), is_supported);
-    conn.ping().await?;
+    conn.begin().await?.rollback().await?;
     Ok(())
 }
 
 #[sqlx_macros::test]
 async fn it_commits() -> anyhow::Result<()> {
-    let Some(mut conn) = connect().await? else {
-        return Ok(());
-    };
+    let mut conn = new::<ClickHouse>().await?;
     let mut observer = new::<ClickHouse>().await?;
     let table = create_table(&mut conn, "id UInt64").await?;
 
@@ -78,9 +53,7 @@ async fn it_commits() -> anyhow::Result<()> {
 
 #[sqlx_macros::test]
 async fn it_rolls_back() -> anyhow::Result<()> {
-    let Some(mut conn) = connect().await? else {
-        return Ok(());
-    };
+    let mut conn = new::<ClickHouse>().await?;
     let table = create_table(&mut conn, "id UInt64").await?;
 
     let mut tx = conn.begin().await?;
@@ -123,9 +96,7 @@ async fn it_rolls_back() -> anyhow::Result<()> {
 
 #[sqlx_macros::test]
 async fn it_begins_with_a_custom_statement() -> anyhow::Result<()> {
-    let Some(mut conn) = connect().await? else {
-        return Ok(());
-    };
+    let mut conn = new::<ClickHouse>().await?;
     let table = create_table(&mut conn, "id UInt64").await?;
     let mut tx = conn.begin_with("BEGIN TRANSACTION").await?;
     insert(&mut tx, &table, 1).await?;
@@ -136,9 +107,7 @@ async fn it_begins_with_a_custom_statement() -> anyhow::Result<()> {
 
 #[sqlx_macros::test]
 async fn it_rejects_nested_transactions() -> anyhow::Result<()> {
-    let Some(mut conn) = connect().await? else {
-        return Ok(());
-    };
+    let mut conn = new::<ClickHouse>().await?;
     let table = create_table(&mut conn, "id UInt64").await?;
 
     let mut tx = conn.begin().await?;
@@ -160,9 +129,7 @@ async fn it_rejects_nested_transactions() -> anyhow::Result<()> {
 
 #[sqlx_macros::test]
 async fn it_describes_statements() -> anyhow::Result<()> {
-    let Some(mut conn) = connect().await? else {
-        return Ok(());
-    };
+    let mut conn = new::<ClickHouse>().await?;
     let mut tx = conn.begin().await?;
     let statement = tx
         .prepare(
@@ -191,9 +158,7 @@ async fn it_describes_statements() -> anyhow::Result<()> {
 
 #[sqlx_macros::test]
 async fn it_works_with_bulk_inserts() -> anyhow::Result<()> {
-    let Some(mut conn) = connect().await? else {
-        return Ok(());
-    };
+    let mut conn = new::<ClickHouse>().await?;
     let table = create_table(&mut conn, "id UInt64").await?;
 
     for commit in [false, true] {
@@ -217,9 +182,7 @@ async fn it_works_with_bulk_inserts() -> anyhow::Result<()> {
 
 #[sqlx_macros::test]
 async fn it_rolls_back_in_a_pool() -> anyhow::Result<()> {
-    let Some(mut conn) = connect().await? else {
-        return Ok(());
-    };
+    let mut conn = new::<ClickHouse>().await?;
     let table = create_table(&mut conn, "id UInt64").await?;
     let pool = pool::<ClickHouse>().await?;
 
@@ -237,9 +200,7 @@ async fn it_rolls_back_in_a_pool() -> anyhow::Result<()> {
 
 #[sqlx_macros::test]
 async fn it_continues_after_an_incomplete_result() -> anyhow::Result<()> {
-    let Some(mut conn) = connect().await? else {
-        return Ok(());
-    };
+    let mut conn = new::<ClickHouse>().await?;
     let table = create_table(&mut conn, "id UInt64").await?;
 
     let mut tx = conn.begin().await?;
@@ -260,9 +221,7 @@ async fn it_continues_after_an_incomplete_result() -> anyhow::Result<()> {
 
 #[sqlx_macros::test]
 async fn it_rolls_back_when_the_connection_is_dropped() -> anyhow::Result<()> {
-    let Some(mut conn) = connect().await? else {
-        return Ok(());
-    };
+    let mut conn = new::<ClickHouse>().await?;
     let mut observer = new::<ClickHouse>().await?;
 
     for sql in ["SELECT 1", "SELECT number FROM system.numbers"] {

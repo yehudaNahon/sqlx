@@ -326,8 +326,9 @@ pub(crate) fn with_example_values(sql: &str, types: &[ClickHouseTypeInfo]) -> St
             },
             Token::Parameter { ty, .. } => default_value(ty),
             Token::EscapedPlaceholder => "?".to_owned(),
-            Token::Word(_) => {
-                after_limit = token.is_word("LIMIT") || token.is_word("OFFSET");
+            Token::Word(word) => {
+                after_limit =
+                    word.eq_ignore_ascii_case("LIMIT") || word.eq_ignore_ascii_case("OFFSET");
                 continue;
             }
             _ => continue,
