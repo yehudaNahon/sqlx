@@ -89,7 +89,7 @@ impl AnyConnectionBackend for ClickHouseConnection {
             .transpose()
             .map_err(sqlx_core::Error::Encode);
 
-        self.run(query, arguments, false)
+        self.run(query, arguments)
             .map(|item| {
                 Ok(match item? {
                     Either::Left(result) => Either::Left(result.into()),
@@ -111,7 +111,7 @@ impl AnyConnectionBackend for ClickHouseConnection {
             .map_err(sqlx_core::Error::Encode);
 
         Box::pin(async move {
-            let mut stream = pin!(self.run(query, arguments, true));
+            let mut stream = pin!(self.run(query, arguments));
             while let Some(item) = stream.try_next().await? {
                 if let Either::Right(row) = item {
                     return Ok(Some(AnyRow::try_from(&row)?));

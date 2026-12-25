@@ -238,6 +238,54 @@ mod time_tests {
     ));
 
     #[sqlx_macros::test]
+    async fn time_far_dates() -> anyhow::Result<()> {
+        let mut conn = new::<ClickHouse>().await?;
+        let now = datetime!(2024-01-02 03:04:05 UTC);
+        let far = datetime!(2299-12-31 00:00:00 UTC);
+
+        let is_before: bool = sqlx::query_scalar(
+            "SELECT toDateTime64('2299-12-31', 3, 'UTC') > ? AND toDateTime64('2299-12-31', 3, 'UTC') = ?",
+        )
+        .bind(now)
+        .bind(far)
+        .fetch_one(&mut conn)
+        .await?;
+        assert!(is_before);
+
+        // No type can hold both values exactly.
+        let nanos = datetime!(2024-01-02 03:04:05.123456789 UTC);
+        let error = sqlx::query("SELECT ?")
+            .bind(vec![nanos, far])
+            .fetch_one(&mut conn)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("out of range"), "{error}");
+        Ok(())
+    }
+
+    #[sqlx_macros::test]
+    async fn time_inlined_dates() -> anyhow::Result<()> {
+        let mut conn = new::<ClickHouse>().await?;
+        let old = datetime!(1925-01-02 03:04:05.5 UTC);
+        let row = sqlx::query(
+            "SELECT ?, {a:DateTime64(3)}, {b:Array(Nullable(DateTime64(1, 'Asia/Tokyo')))}, length(?)",
+        )
+        .bind(old)
+        .bind(old)
+        .bind(vec![Some(old), None])
+        .bind("x".repeat(200_000))
+        .fetch_one(&mut conn)
+        .await?;
+        assert_eq!(row.try_get::<OffsetDateTime, _>(0)?, old);
+        assert_eq!(row.try_get::<OffsetDateTime, _>(1)?, old);
+        assert_eq!(
+            row.try_get::<Vec<Option<OffsetDateTime>>, _>(2)?,
+            [Some(old), None]
+        );
+        Ok(())
+    }
+
+    #[sqlx_macros::test]
     async fn time_time() -> anyhow::Result<()> {
         let mut conn = new::<ClickHouse>().await?;
         if conn.server_version() < (25, 10) {

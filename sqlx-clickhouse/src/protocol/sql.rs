@@ -22,6 +22,8 @@ pub(crate) enum Token<'a> {
         name: &'a str,
         ty: &'a str,
     },
+    /// The keyword before the rows of an `INSERT` statement.
+    Values,
     /// The inline data that follows `INSERT … FORMAT <name>`.
     Data,
     Other,
@@ -38,19 +40,96 @@ pub(crate) struct Tokens<'a> {
     sql: &'a str,
     pos: usize,
     depth: usize,
-    is_insert: Option<bool>,
-    state: FormatState,
-    data_follows: bool,
+    section: Section,
+    previous: Previous,
 }
 
-/// Tracks the position of a `FORMAT` clause.
+/// The part of a statement, to find the start of the data of an `INSERT`.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FormatState {
+enum Section {
     Start,
-    /// The next word is the name of a table or a column, not a keyword.
-    Name,
-    /// The next word is the name of a format.
+    /// An `INSERT` statement, up to its query or its data.
+    Insert,
+    /// The query of an `INSERT` statement.
+    Query,
+    Data,
+    Other,
+}
+
+/// The meaning of the previous token for the next one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Previous {
+    /// An expression or a name must follow, so the next word is not a clause.
+    Incomplete,
+    Complete,
+    /// The name of a format must follow.
     Format,
+}
+
+/// The keywords that a name or an expression must follow.
+const INCOMPLETE: &[&str] = &[
+    "ALL", "AND", "ANY", "AS", "BETWEEN", "BY", "CASE", "DISTINCT", "DIV", "ELSE", "FROM",
+    "HAVING", "ILIKE", "IN", "INTERVAL", "INTO", "IS", "JOIN", "LIKE", "LIMIT", "MOD", "NOT",
+    "OFFSET", "ON", "OR", "PREWHERE", "QUALIFY", "REGEXP", "SELECT", "SET", "SETTINGS", "TABLE",
+    "THEN", "USING", "WHEN", "WHERE", "WITH",
+];
+
+/// The keywords that can follow a name or an expression, so they are not the name of a format.
+const AFTER_EXPRESSION: &[&str] = &[
+    "AND",
+    "ANTI",
+    "ANY",
+    "ARRAY",
+    "AS",
+    "ASC",
+    "ASOF",
+    "BETWEEN",
+    "CROSS",
+    "DESC",
+    "DIV",
+    "ELSE",
+    "END",
+    "EXCEPT",
+    "FINAL",
+    "FROM",
+    "FULL",
+    "GLOBAL",
+    "GROUP",
+    "HAVING",
+    "ILIKE",
+    "IN",
+    "INNER",
+    "INTERSECT",
+    "IS",
+    "JOIN",
+    "LEFT",
+    "LIKE",
+    "LIMIT",
+    "MOD",
+    "NOT",
+    "NULLS",
+    "OFFSET",
+    "ON",
+    "OR",
+    "ORDER",
+    "PREWHERE",
+    "QUALIFY",
+    "REGEXP",
+    "RIGHT",
+    "SAMPLE",
+    "SEMI",
+    "SETTINGS",
+    "THEN",
+    "UNION",
+    "USING",
+    "WHEN",
+    "WHERE",
+    "WINDOW",
+    "WITH",
+];
+
+fn is_one_of(word: &str, keywords: &[&str]) -> bool {
+    keywords.iter().any(|k| k.eq_ignore_ascii_case(word))
 }
 
 pub(crate) fn tokens(sql: &str) -> Tokens<'_> {
@@ -58,14 +137,22 @@ pub(crate) fn tokens(sql: &str) -> Tokens<'_> {
         sql,
         pos: 0,
         depth: 0,
-        is_insert: None,
-        state: FormatState::Start,
-        data_follows: false,
+        section: Section::Start,
+        previous: Previous::Complete,
     }
 }
 
 fn is_word_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || !byte.is_ascii()
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$')
+}
+
+/// The server also skips the invisible characters that a copy from a document can contain.
+fn is_whitespace(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '\u{180e}' | '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}'
+        )
 }
 
 impl<'a> Tokens<'a> {
@@ -88,9 +175,17 @@ impl<'a> Tokens<'a> {
                     self.skip_past(b"\n")
                 }
                 [b'/', b'*', ..] => self.skip_block_comment(),
+                [b, ..] if !b.is_ascii() => match self.next_char().filter(|c| is_whitespace(*c)) {
+                    Some(c) => self.pos += c.len_utf8(),
+                    None => return,
+                },
                 _ => return,
             }
         }
+    }
+
+    fn next_char(&self) -> Option<char> {
+        self.sql[self.pos..].chars().next()
     }
 
     fn skip_block_comment(&mut self) {
@@ -134,6 +229,97 @@ impl<'a> Tokens<'a> {
     fn skip_word(&mut self) {
         while self.rest().first().is_some_and(|b| is_word_byte(*b)) {
             self.pos += 1;
+        }
+    }
+
+    /// Skips a character that is not in ASCII, or a string in curly quotes, which has no escapes.
+    fn skip_unicode(&mut self) {
+        let c = self.next_char();
+        self.pos += c.map_or(0, char::len_utf8);
+        match c {
+            Some('‘') => self.skip_past("’".as_bytes()),
+            Some('“') => self.skip_past("”".as_bytes()),
+            _ => {}
+        }
+    }
+
+    /// Finds the clauses of an `INSERT` statement that data follows. Updates the state.
+    fn classify(&mut self, start: usize, token: Token<'a>) -> Token<'a> {
+        let previous = std::mem::replace(&mut self.previous, Previous::Complete);
+        let word = match token {
+            Token::Word(word) => word,
+            Token::Semicolon => {
+                self.section = Section::Start;
+                return token;
+            }
+            Token::Open => {
+                self.previous = Previous::Incomplete;
+                return token;
+            }
+            Token::Other => {
+                // The end of a string, a quoted name, or a list completes an expression.
+                let first = self.sql.as_bytes()[start];
+                if matches!(first, b'!'..=b'~')
+                    && !matches!(first, b'\'' | b'"' | b'`' | b']' | b'}' | b'$')
+                {
+                    self.previous = Previous::Incomplete;
+                }
+                return token;
+            }
+            _ => return token,
+        };
+
+        if self.section == Section::Start {
+            self.section = if word.eq_ignore_ascii_case("INSERT") {
+                Section::Insert
+            } else {
+                Section::Other
+            };
+        }
+        if !matches!(self.section, Section::Insert | Section::Query) || self.depth > 0 {
+            return token;
+        }
+
+        let keywords = match self.section {
+            Section::Insert => &["TABLE"],
+            _ => INCOMPLETE,
+        };
+        match previous {
+            // This is a name, unless a different keyword follows, such as in `INTO TABLE`.
+            Previous::Incomplete if !is_one_of(word, keywords) => {}
+            Previous::Format if word.eq_ignore_ascii_case("VALUES") => return Token::Values,
+            Previous::Format => self.section = Section::Data,
+            Previous::Complete if word.eq_ignore_ascii_case("FORMAT") => {
+                if self
+                    .next_word()
+                    .is_some_and(|next| !is_one_of(next, AFTER_EXPRESSION))
+                {
+                    self.previous = Previous::Format;
+                }
+            }
+            Previous::Complete
+                if self.section == Section::Insert && word.eq_ignore_ascii_case("VALUES") =>
+            {
+                return Token::Values;
+            }
+            _ => {
+                if is_one_of(word, &["SELECT", "FROM", "WITH"]) {
+                    self.section = Section::Query;
+                }
+                if is_one_of(word, INCOMPLETE) {
+                    self.previous = Previous::Incomplete;
+                }
+            }
+        }
+        token
+    }
+
+    fn next_word(&self) -> Option<&'a str> {
+        let mut lookahead = tokens(self.sql);
+        lookahead.pos = self.pos;
+        match lookahead.next()? {
+            (_, Token::Word(word)) => Some(word),
+            _ => None,
         }
     }
 
@@ -188,8 +374,7 @@ impl<'a> Iterator for Tokens<'a> {
     type Item = (Range<usize>, Token<'a>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.data_follows {
-            self.data_follows = false;
+        if self.section == Section::Data {
             let start = self.pos;
             self.pos = self.sql.len();
             return (start < self.pos).then_some((start..self.pos, Token::Data));
@@ -214,6 +399,10 @@ impl<'a> Iterator for Tokens<'a> {
                     self.skip_word();
                     Token::Word(&self.sql[start..self.pos])
                 }
+                _ if !byte.is_ascii() => {
+                    self.skip_unicode();
+                    Token::Other
+                }
                 b'{' => self.parameter().unwrap_or_else(|| {
                     self.pos += 1;
                     Token::Other
@@ -237,25 +426,7 @@ impl<'a> Iterator for Tokens<'a> {
             },
         };
 
-        let state = std::mem::replace(&mut self.state, FormatState::Start);
-        match token {
-            Token::Semicolon => self.is_insert = None,
-            Token::Other if self.sql.as_bytes()[start] == b'.' => self.state = FormatState::Name,
-            Token::Word(word) if self.is_insert.is_none() => {
-                self.is_insert = Some(word.eq_ignore_ascii_case("INSERT"));
-            }
-            Token::Word(_) if self.is_insert == Some(true) && self.depth == 0 => {
-                if state == FormatState::Format {
-                    self.data_follows = !token.is_word("VALUES");
-                } else if token.is_word("INTO") || token.is_word("TABLE") {
-                    self.state = FormatState::Name;
-                } else if state == FormatState::Start && token.is_word("FORMAT") {
-                    self.state = FormatState::Format;
-                }
-            }
-            _ => {}
-        }
-
+        let token = self.classify(start, token);
         Some((start..self.pos, token))
     }
 }
@@ -279,13 +450,10 @@ pub(crate) fn split(sql: &str) -> Vec<&str> {
 
 /// Get an `INSERT` statement without the values or the inline data.
 pub(crate) fn before_data(sql: &str) -> &str {
-    let mut depth = 0usize;
     for (range, token) in tokens(sql) {
         match token {
-            Token::Open => depth += 1,
-            Token::Close => depth = depth.saturating_sub(1),
             Token::Data => return &sql[..range.start],
-            _ if depth == 0 && token.is_word("VALUES") => return &sql[..range.end],
+            Token::Values => return &sql[..range.end],
             _ => {}
         }
     }
@@ -437,6 +605,8 @@ mod tests {
             ("SELECT a ?? b : c, ?", 1),
             ("SELECT {'?': ?}", 1),
             ("SELECT 'unterminated ?", 0),
+            ("SELECT ‘it's ?’, “a\"?”, ?", 1),
+            ("SELECT\u{a0}? –, ?", 2),
         ] {
             assert_eq!(placeholders(sql), count, "{sql}");
         }
@@ -477,10 +647,54 @@ mod tests {
             split("INSERT INTO t FORMAT Values (1); SELECT 2"),
             ["INSERT INTO t FORMAT Values (1)", "SELECT 2"]
         );
-        for table in ["format", "db.format", "TABLE format"] {
-            let sql = format!("INSERT INTO {table} SELECT ?; SELECT 2");
+        for start in [
+            "INTO format",
+            "INTO db.format",
+            "INTO TABLE format",
+            "INTO t SELECT a, format FROM s WHERE",
+            "INTO t SELECT format AS a FROM s WHERE",
+            "INTO t SELECT a format FROM s WHERE",
+            "INTO t SELECT * FROM s WHERE format = 1 AND",
+            "INTO t SELECT * FROM s WHERE a = format OR",
+            "INTO t SELECT * FROM s ORDER BY format LIMIT",
+            "INTO t SELECT * FROM format('CSV', '1') WHERE",
+            "INTO t SELECT format(a, b),",
+        ] {
+            let sql = format!("INSERT {start} ?; SELECT 2");
             assert_eq!(split(&sql).len(), 2, "{sql}");
             assert_eq!(placeholders(&sql), 1, "{sql}");
+        }
+        for start in [
+            "INTO t",
+            "INTO t (a, format)",
+            "INTO `t`",
+            "INTO format",
+            "INTO TABLE set",
+            "INTO t SETTINGS async_insert = 1",
+            "INTO t SELECT a FROM input('a String')",
+        ] {
+            let sql = format!("INSERT {start} FORMAT CSV\n1;?");
+            assert_eq!(split(&sql).len(), 1, "{sql}");
+            assert_eq!(placeholders(&sql), 0, "{sql}");
+        }
+    }
+
+    #[test]
+    fn finds_the_rows_of_an_insert() {
+        for sql in [
+            "INSERT INTO t VALUES",
+            "INSERT INTO values VALUES",
+            "INSERT INTO t (values) SETTINGS a = 1 VALUES",
+            "INSERT INTO t FORMAT Values",
+        ] {
+            assert_eq!(before_data(&format!("{sql} (?)")), sql);
+        }
+        for sql in [
+            "INSERT INTO t SELECT * FROM values('a Int8', 1) WHERE a = ?",
+            "INSERT INTO t SELECT values FROM s",
+            "INSERT INTO t SELECT a values, ? FROM s",
+        ] {
+            assert_eq!(before_data(sql), sql);
         }
     }
 

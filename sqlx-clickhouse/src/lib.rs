@@ -20,7 +20,8 @@
 //! # }
 //! ```
 //!
-//! A native parameter that occurs more than one time takes one argument. Write `??` for the
+//! A native parameter that occurs more than one time takes one argument. An argument that the
+//! explicit type cannot hold, such as `300` for `{x:UInt8}`, causes an error. Write `??` for the
 //! ternary operator of ClickHouse in a query that you run with [`query()`][crate::query::query].
 //!
 //! The arguments are server-side parameters. ClickHouse limits their number and size, so the driver
@@ -33,12 +34,19 @@
 //! ### Sessions
 //! The connection creates a server session for the first statement that needs one, such as `SET`,
 //! `USE` or `CREATE TEMPORARY TABLE`. If the server drops the session, later queries fail instead of
-//! running without the session state.
+//! running without the session state. The server keeps an idle session for one hour, or for the
+//! number of seconds in the `session_timeout` parameter of the URL.
 //!
 //! ### Transactions
 //! [`Connection::begin()`][crate::connection::Connection::begin] needs a server with
 //! `allow_experimental_transactions`. ClickHouse does not have savepoints, so transactions cannot be
 //! nested.
+//!
+//! ClickHouse ends a transaction if a query in it is cancelled. Thus the driver reads each result in
+//! a transaction to its end, even if you need only the first row. Use `LIMIT` for large tables.
+//!
+//! If you drop a connection that has an open transaction, a background task rolls it back. If the
+//! runtime stops before that, the transaction stays open until the session times out.
 #![deny(clippy::cast_possible_truncation)]
 #![deny(clippy::cast_possible_wrap)]
 #![deny(clippy::cast_sign_loss)]

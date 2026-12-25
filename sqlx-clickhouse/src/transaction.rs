@@ -33,6 +33,16 @@ impl TransactionState {
         self.needs_rollback
     }
 
+    /// Returns `true` if the caller can still commit the transaction.
+    pub(crate) fn is_active(&self) -> bool {
+        self.is_open && !self.needs_rollback
+    }
+
+    /// Let the next `flush()` roll back the transaction, if there is one.
+    pub(crate) fn abandon(&mut self) {
+        self.needs_rollback = self.is_open;
+    }
+
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
     }
@@ -78,14 +88,13 @@ impl TransactionManager for ClickHouseTransactionManager {
         let state = &mut conn.inner.transaction;
         if state.rejected > 0 {
             state.rejected -= 1;
-        } else if state.is_open {
-            state.needs_rollback = true;
+        } else {
+            state.abandon();
         }
     }
 
     fn get_transaction_depth(conn: &ClickHouseConnection) -> usize {
-        let state = &conn.inner.transaction;
-        usize::from(state.is_open && !state.needs_rollback)
+        usize::from(conn.inner.transaction.is_active())
     }
 }
 

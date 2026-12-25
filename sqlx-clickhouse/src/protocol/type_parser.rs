@@ -212,7 +212,7 @@ impl<'a> Parser<'a> {
         let has_arguments = self.eat(b'(');
 
         let kind = if has_arguments {
-            let kind = self.parse_arguments(name)?;
+            let kind = self.parse_arguments(name)?.validate()?;
             self.expect(b')')?;
             kind
         } else {
@@ -491,6 +491,10 @@ mod tests {
             "FixedString(x)",
             "Enum8('a = 1)",
             "Tuple(a",
+            "Decimal(9, 10)",
+            "Decimal(154, 0)",
+            "Decimal64(4000000000)",
+            "DateTime64(10)",
         ] {
             assert!(parse(name).is_err(), "{name}");
         }

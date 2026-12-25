@@ -440,6 +440,54 @@ async fn it_maps_a_struct_to_a_named_tuple() -> anyhow::Result<()> {
 }
 
 #[sqlx::test]
+async fn it_binds_a_struct_by_the_names_of_the_elements() -> anyhow::Result<()> {
+    #[derive(PartialEq, Clone, Debug, sqlx::Type)]
+    struct Size {
+        width: i32,
+        #[sqlx(rename = "h")]
+        height: i32,
+    }
+    let mut conn = new::<ClickHouse>().await?;
+    let size = Size {
+        width: 1,
+        height: 2,
+    };
+
+    let sizes: (Size, Vec<Size>, i32) = sqlx::query_as(
+        "SELECT {a:Tuple(h Int32, width Int32)} AS a, {b:Array(Tuple(h Int8, width Int64))}, a.h",
+    )
+    .bind(&size)
+    .bind(vec![size.clone()])
+    .fetch_one(&mut conn)
+    .await?;
+    assert_eq!(sizes, (size.clone(), vec![size.clone()], 2));
+
+    let mut insert = {
+        conn.execute("CREATE TEMPORARY TABLE sizes (size Tuple(h Int32, width Int32))")
+            .await?;
+        conn.bulk_insert("sizes", &[]).await?
+    };
+    insert
+        .push_row(|row| {
+            row.push_bind(&size);
+        })
+        .await?;
+    insert.finish().await?;
+    let inserted: Size = sqlx::query_scalar("SELECT size FROM sizes")
+        .fetch_one(&mut conn)
+        .await?;
+    assert_eq!(inserted, size);
+
+    let error = sqlx::query("SELECT {a:Tuple(height Int32, width Int32)}")
+        .bind(&size)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("\"height\""), "{error}");
+    Ok(())
+}
+
+#[sqlx::test]
 async fn it_decodes_a_struct_by_the_names_of_the_elements() -> anyhow::Result<()> {
     #[derive(PartialEq, Debug, sqlx::Type)]
     struct Pair {

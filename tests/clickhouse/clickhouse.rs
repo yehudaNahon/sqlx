@@ -478,6 +478,14 @@ async fn it_does_not_change_the_result_of_fetch_one() -> anyhow::Result<()> {
         ),
         ("(SELECT 4::UInt64)", 4),
         (
+            "SELECT number FROM numbers(3) EXCEPT SELECT number FROM numbers(2)",
+            2,
+        ),
+        (
+            "SELECT number FROM numbers(3) INTERSECT SELECT number FROM numbers(2, 9)",
+            2,
+        ),
+        (
             "SELECT count() FROM numbers(4) LIMIT 1 SETTINGS max_threads = 1",
             4,
         ),
@@ -773,5 +781,121 @@ async fn it_applies_url_settings() -> anyhow::Result<()> {
     .fetch_one(&pool)
     .await?;
     assert_eq!((threads, comment.as_str()), (3, "a+b c"));
+    Ok(())
+}
+
+#[sqlx_macros::test]
+async fn it_rejects_values_that_a_parameter_cannot_hold() -> anyhow::Result<()> {
+    let mut conn = new::<ClickHouse>().await?;
+    let query = sqlx::query;
+    for (query, expected) in [
+        (query("SELECT {x:UInt8}").bind(300), "out of range"),
+        (query("SELECT {x:UInt64}").bind(-1), "out of range"),
+        (
+            query("SELECT {x:Array(UInt8)}").bind(vec![1, 256]),
+            "out of range",
+        ),
+        (query("SELECT {x:Bool}").bind(None::<bool>), "NULL"),
+        (query("SELECT {x:String}").bind(None::<&str>), "NULL"),
+        (
+            query("SELECT {x:FixedString(2)}").bind("abc"),
+            "out of range",
+        ),
+        (query("SELECT {x:Enum8('a' = 1)}").bind("b"), "variant"),
+        (
+            query("SELECT {x:Tuple(Date, UInt8)}").bind(("2024-01-02", 256)),
+            "out of range",
+        ),
+    ] {
+        let error = conn.fetch_one(query).await.unwrap_err();
+        assert!(matches!(error, sqlx::Error::Encode(_)), "{error:?}");
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+
+    // The server converts the text of the other values.
+    let values: (String, u8, Option<String>, String) = sqlx::query_as(
+        "SELECT toString({a:Date}), {b:UInt8}, {c:Nullable(String)}, toString({d:Decimal(9, 2)})",
+    )
+    .bind("2024-01-02")
+    .bind("5")
+    .bind(None::<String>)
+    .bind(1.5_f64)
+    .fetch_one(&mut conn)
+    .await?;
+    assert_eq!(values, ("2024-01-02".into(), 5, None, "1.5".into()));
+    Ok(())
+}
+
+#[sqlx_macros::test]
+async fn it_works_after_the_permissions_change() -> anyhow::Result<()> {
+    let mut conn = new::<ClickHouse>().await?;
+    conn.execute("SET readonly = 1").await?;
+    let value: f64 = sqlx::query_scalar("SELECT ?")
+        .bind(0.1_f64)
+        .fetch_one(&mut conn)
+        .await?;
+    assert_eq!(value, 0.1);
+    conn.ping().await?;
+    conn.close().await?;
+    Ok(())
+}
+
+#[sqlx_macros::test]
+async fn it_inserts_from_a_column_that_has_the_name_of_a_clause() -> anyhow::Result<()> {
+    let mut conn = new::<ClickHouse>().await?;
+    conn.execute("CREATE TEMPORARY TABLE clauses (id UInt8, format String, values String)")
+        .await?;
+    sqlx::query("INSERT INTO clauses VALUES (?, ?, ?)")
+        .bind(1)
+        .bind("csv")
+        .bind("a")
+        .execute(&mut conn)
+        .await?;
+    sqlx::query(
+        "INSERT INTO clauses SELECT id + ?, format, values FROM clauses WHERE format = ? AND ‘?’ != values",
+    )
+    .bind(1)
+    .bind("csv")
+    .execute(&mut conn)
+    .await?;
+    let rows: Vec<(u8, String, String)> = sqlx::query_as("SELECT * FROM clauses ORDER BY id")
+        .fetch_all(&mut conn)
+        .await?;
+    assert_eq!(
+        rows,
+        [1, 2].map(|id| (id, "csv".to_owned(), "a".to_owned()))
+    );
+    Ok(())
+}
+
+#[sqlx_macros::test]
+async fn it_rejects_rows_without_data() -> anyhow::Result<()> {
+    let mut conn = new::<ClickHouse>().await?;
+    let error = conn.fetch_all("SELECT tuple()").await.unwrap_err();
+    assert!(error.to_string().contains("empty tuples"), "{error}");
+
+    let row = conn.fetch_one("SELECT tuple(), 1").await?;
+    assert_eq!(row.try_get::<u8, _>(1)?, 1);
+    Ok(())
+}
+
+#[sqlx_macros::test]
+async fn it_reports_json_that_it_cannot_decode() -> anyhow::Result<()> {
+    let mut conn = options().username("read_only").connect().await?;
+    if conn.server_version() < (25, 8) {
+        return Ok(());
+    }
+    for ty in ["JSON", "Dynamic", "Array(Dynamic)"] {
+        let value = match ty {
+            "Array(Dynamic)" => "[CAST('{\"a\": 1}', 'JSON')::Dynamic]",
+            _ => "CAST('{\"a\": 1}', 'JSON')",
+        };
+        let error = conn
+            .fetch_all(AssertSqlSafe(format!("SELECT {value}::{ty}, 1")))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("toJSONString()"), "{error}");
+    }
+    conn.ping().await?;
     Ok(())
 }

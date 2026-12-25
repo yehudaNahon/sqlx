@@ -1,3 +1,4 @@
+use futures_util::TryStreamExt;
 use sqlx::clickhouse::{ClickHouse, ClickHouseConnection};
 use sqlx::{
     AssertSqlSafe, Column, Connection, Error, Executor, Row, SqlSafeStr, Statement, TypeInfo,
@@ -241,4 +242,63 @@ async fn it_rolls_back_in_a_pool() -> anyhow::Result<()> {
     pool.close().await;
     assert_eq!(count(&mut conn, &table).await?, 5);
     drop_table(&mut conn, &table).await
+}
+
+#[sqlx_macros::test]
+async fn it_continues_after_an_incomplete_result() -> anyhow::Result<()> {
+    let Some(mut conn) = connect().await? else {
+        return Ok(());
+    };
+    let table = create_table(&mut conn).await?;
+
+    let mut tx = conn.begin().await?;
+    insert(&mut tx, &table, 1).await?;
+    let first = tx
+        .fetch_one("SELECT number FROM numbers(5000000)")
+        .await?
+        .get::<u64, _>(0);
+    assert_eq!(first, 0);
+    let mut rows = tx.fetch("SELECT number FROM numbers(5000000)");
+    assert!(rows.try_next().await?.is_some());
+    drop(rows);
+    insert(&mut tx, &table, 2).await?;
+    tx.commit().await?;
+    assert_eq!(count(&mut conn, &table).await?, 2);
+    drop_table(&mut conn, &table).await
+}
+
+#[sqlx_macros::test]
+async fn it_rolls_back_when_the_connection_is_dropped() -> anyhow::Result<()> {
+    let Some(mut conn) = connect().await? else {
+        return Ok(());
+    };
+    let mut observer = new::<ClickHouse>().await?;
+
+    for sql in ["SELECT 1", "SELECT number FROM system.numbers"] {
+        let mut tx = conn.begin().await?;
+        let id: String = sqlx::query_scalar("SELECT toString(transactionID())")
+            .fetch_one(&mut *tx)
+            .await?;
+        assert!(tx.fetch(sql).try_next().await?.is_some());
+        // The guard of the transaction does not start the rollback.
+        std::mem::forget(tx);
+        drop(conn);
+
+        let mut is_open = true;
+        for _ in 0..100 {
+            is_open = sqlx::query_scalar(
+                "SELECT count() > 0 FROM system.transactions WHERE toString(tid) = ?",
+            )
+            .bind(&id)
+            .fetch_one(&mut observer)
+            .await?;
+            if !is_open {
+                break;
+            }
+            sqlx::__rt::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(!is_open, "{sql}");
+        conn = new::<ClickHouse>().await?;
+    }
+    Ok(())
 }

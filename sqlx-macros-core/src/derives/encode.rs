@@ -202,7 +202,7 @@ fn expand_derive_encode_struct(
     input: &DeriveInput,
     fields: &Punctuated<Field, Comma>,
 ) -> syn::Result<TokenStream> {
-    check_struct_attributes(input, fields)?;
+    let attributes = check_struct_attributes(input, fields)?;
 
     let mut tts = TokenStream::new();
 
@@ -270,7 +270,11 @@ fn expand_derive_encode_struct(
     }
 
     if cfg!(feature = "clickhouse") {
-        tts.extend(clickhouse::expand_struct_encode(input, fields));
+        tts.extend(clickhouse::expand_struct_encode(
+            input,
+            &attributes,
+            fields,
+        )?);
     }
 
     Ok(tts)

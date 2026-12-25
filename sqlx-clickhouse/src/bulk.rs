@@ -376,7 +376,7 @@ impl ClickHouseRowWriter<'_> {
         // `push_row()` reports the incorrect number of values.
         if let Some((name, ty)) = self.columns.get(index) {
             let result = ClickHouseArgumentBuffer::encode(value)
-                .and_then(|value: Value| value.write_binary(ty, self.buf));
+                .and_then(|value: Value| Ok(value.write_binary(ty, self.buf)?));
             if let Err(source) = result {
                 self.error = Some(Error::Encode(
                     format!("cannot insert the value of the column {name:?}: {source}").into(),

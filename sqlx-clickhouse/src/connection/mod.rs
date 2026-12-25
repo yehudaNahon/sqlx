@@ -2,6 +2,7 @@ use std::fmt::{self, Debug, Formatter};
 use std::future::Future;
 
 pub(crate) use sqlx_core::connection::*;
+use sqlx_core::rt;
 use sqlx_core::sql_str::SqlSafeStr;
 
 use crate::error::Error;
@@ -84,6 +85,30 @@ impl ClickHouseConnection {
     /// The major and minor version of the server.
     pub fn server_version(&self) -> (u32, u32) {
         self.inner.server.version
+    }
+}
+
+/// Rolls back the transaction and closes the session, if there is a runtime for this work.
+impl Drop for ClickHouseConnection {
+    fn drop(&mut self) {
+        if self.inner.session_id.is_none() {
+            return;
+        }
+        let options = self.inner.options.clone();
+        let mut inner = std::mem::replace(&mut *self.inner, ConnectionInner::new(options));
+        #[cfg(feature = "migrate")]
+        drop(inner.migration_lock.take());
+        inner.transaction.abandon();
+
+        rt::try_spawn(async move {
+            let result = async {
+                inner.flush().await?;
+                inner.close_session().await
+            };
+            if let Err(error) = result.await {
+                tracing::debug!("could not close the session of a dropped connection: {error}");
+            }
+        });
     }
 }
 

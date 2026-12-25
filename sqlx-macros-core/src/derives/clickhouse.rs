@@ -75,8 +75,13 @@ pub fn expand_struct_type(
     ))
 }
 
-pub fn expand_struct_encode(input: &DeriveInput, fields: &Punctuated<Field, Comma>) -> TokenStream {
+pub fn expand_struct_encode(
+    input: &DeriveInput,
+    attributes: &SqlxContainerAttributes,
+    fields: &Punctuated<Field, Comma>,
+) -> syn::Result<TokenStream> {
     let ident = &input.ident;
+    let names = field_names(attributes, fields)?;
     let ids = fields.iter().map(|field| &field.ident);
 
     let mut generics = with_bounds(&input.generics, fields, |ty| {
@@ -88,7 +93,7 @@ pub fn expand_struct_encode(input: &DeriveInput, fields: &Punctuated<Field, Comm
     generics.params.push(parse_quote!('q));
     let (impl_generics, _, where_clause) = generics.split_for_impl();
 
-    quote!(
+    Ok(quote!(
         #[automatically_derived]
         impl #impl_generics ::sqlx::encode::Encode<'q, ::sqlx::ClickHouse> for #ident #ty_generics
         #where_clause
@@ -100,12 +105,12 @@ pub fn expand_struct_encode(input: &DeriveInput, fields: &Punctuated<Field, Comm
                 let mut encoder =
                     ::sqlx::clickhouse::types::ClickHouseTupleEncoder::default();
 
-                #(encoder.encode(&self.#ids)?;)*
+                #(encoder.encode_field(#names, &self.#ids)?;)*
 
                 encoder.finish(buf)
             }
         }
-    )
+    ))
 }
 
 pub fn expand_struct_decode(

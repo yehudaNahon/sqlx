@@ -3,7 +3,6 @@ use std::cmp;
 use std::io::Write;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use crate::error::BoxDynError;
 use crate::protocol::integer;
 use crate::protocol::reader::{write_bytes, write_varint};
 use crate::protocol::{binary_type, sql};
@@ -46,7 +45,19 @@ pub(crate) enum Value {
     Interval(i64, ClickHouseIntervalUnit),
     Array(Vec<Value>),
     Map(Vec<(Value, Value)>),
-    Tuple(Vec<Value>),
+    /// The names are those of the fields of a struct.
+    Tuple(Vec<(Option<&'static str>, Value)>),
+}
+
+/// The reason why the driver cannot convert a value to a type.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ConvertError {
+    /// The driver does not have this conversion, but the server can have it.
+    #[error("{0}")]
+    Mismatch(String),
+
+    #[error("{0}")]
+    Invalid(String),
 }
 
 /// A decimal number as digits without a decimal point.
@@ -133,7 +144,7 @@ impl Value {
             Self::Tuple(items) => TypeKind::Tuple(
                 items
                     .iter()
-                    .map(|item| (None, item.natural_type()))
+                    .map(|(name, item)| (name.map(str::to_owned), item.natural_type()))
                     .collect(),
             )
             .into(),
@@ -227,11 +238,20 @@ impl Value {
                     TypeKind::Tuple(fields) => fields,
                     _ => &[],
                 };
-                write_list(out, "()", items.iter().enumerate(), |out, (i, item)| {
+                write_list(out, "()", 0..items.len(), |out, i| {
                     let ty = fields.get(i).map_or(&any, |(_, ty)| ty);
+                    let item = tuple_item(items, fields, i).unwrap_or(&Self::Null);
                     item.write_text_nested(ty.non_null(), format, true, out)
                 });
             }
+        }
+    }
+
+    /// Make sure that the server does not change the value when it converts the text to `ty`.
+    pub(crate) fn check(&self, ty: &ClickHouseTypeInfo) -> Result<(), ConvertError> {
+        match self.write_binary(ty, &mut Vec::new()) {
+            Err(error @ ConvertError::Invalid(_)) => Err(error),
+            Ok(()) | Err(ConvertError::Mismatch(_)) => Ok(()),
         }
     }
 
@@ -240,22 +260,22 @@ impl Value {
         &self,
         ty: &ClickHouseTypeInfo,
         out: &mut Vec<u8>,
-    ) -> Result<(), BoxDynError> {
-        let mismatch = || -> BoxDynError {
-            format!(
+    ) -> Result<(), ConvertError> {
+        let mismatch = || {
+            ConvertError::Mismatch(format!(
                 "cannot convert a value of type `{}` to `{ty}`",
                 self.natural_type()
-            )
-            .into()
+            ))
         };
-        let overflow = || -> BoxDynError { format!("the value is out of range for `{ty}`").into() };
+        let overflow = || ConvertError::Invalid(format!("the value is out of range for `{ty}`"));
 
         match (self, ty.kind()) {
             (Self::Null, TypeKind::Nullable(_)) => out.push(1),
             (Self::Null, TypeKind::Variant(_)) => out.push(u8::MAX),
             (Self::Null, TypeKind::Dynamic | TypeKind::Nothing) => out.push(0),
+            (Self::Null, TypeKind::Opaque) => return Err(mismatch()),
             (Self::Null, _) => {
-                return Err(format!("`{ty}` cannot hold `NULL`").into());
+                return Err(ConvertError::Invalid(format!("`{ty}` cannot hold `NULL`")));
             }
             (_, TypeKind::Nullable(inner)) => {
                 out.push(0);
@@ -263,7 +283,8 @@ impl Value {
             }
             (_, TypeKind::Dynamic) => {
                 let ty = self.natural_type();
-                binary_type::write(out, &ty)?;
+                binary_type::write(out, &ty)
+                    .map_err(|error| ConvertError::Invalid(error.to_string()))?;
                 self.write_binary(&ty, out)?;
             }
             (_, TypeKind::Variant(types)) => self.write_variant(types, out).ok_or_else(mismatch)?,
@@ -291,7 +312,9 @@ impl Value {
                             .iter()
                             .any(|(_, value)| value.to_string() == digits);
                         if !known {
-                            return Err(format!("`{ty}` does not have the value {digits}").into());
+                            return Err(ConvertError::Invalid(format!(
+                                "`{ty}` does not have the value {digits}"
+                            )));
                         }
                         write_int(out, &digits, true, *bytes).ok_or_else(overflow)?;
                     }
@@ -313,9 +336,12 @@ impl Value {
             }
             (Self::Decimal(value), TypeKind::Decimal { precision, scale }) => {
                 let digits = value.rescale(*scale).ok_or_else(|| {
-                    format!("`{ty}` cannot hold {} without rounding", value.text())
+                    ConvertError::Invalid(format!(
+                        "`{ty}` cannot hold {} without rounding",
+                        value.text()
+                    ))
                 })?;
-                let max_len = usize::try_from(*precision)?;
+                let max_len = usize::try_from(*precision).unwrap_or(usize::MAX);
                 if digits.trim_start_matches(['-', '0']).len() > max_len {
                     return Err(overflow());
                 }
@@ -338,7 +364,9 @@ impl Value {
                         .find(|(name, _)| name.as_bytes() == value)
                         .ok_or_else(|| {
                             let name = String::from_utf8_lossy(value);
-                            format!("`{ty}` does not have the variant {name:?}")
+                            ConvertError::Invalid(format!(
+                                "`{ty}` does not have the variant {name:?}"
+                            ))
                         })?;
                     out.extend_from_slice(&value.to_le_bytes()[..*bytes]);
                 }
@@ -385,9 +413,7 @@ impl Value {
             }
             (Self::Array(items), TypeKind::Array(element)) => {
                 write_varint(out, items.len());
-                for item in items {
-                    item.write_binary(element, out)?;
-                }
+                write_binary_items(items.iter().map(|item| (item, element)), out)?;
             }
             (Self::Array(items), TypeKind::Map(..)) => {
                 let entries = pairs(items).ok_or_else(mismatch)?;
@@ -398,9 +424,18 @@ impl Value {
                 write_binary_map(&entries, ty, out)?;
             }
             (Self::Tuple(items), TypeKind::Tuple(fields)) if items.len() == fields.len() => {
-                for (item, (_, ty)) in items.iter().zip(fields) {
-                    item.write_binary(ty, out)?;
-                }
+                let items = fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (name, ty))| {
+                        let item = tuple_item(items, fields, i).ok_or_else(|| {
+                            let name = name.as_deref().unwrap_or_default();
+                            ConvertError::Invalid(format!("no value for the field {name:?}"))
+                        })?;
+                        Ok((item, ty))
+                    })
+                    .collect::<Result<Vec<_>, ConvertError>>()?;
+                write_binary_items(items, out)?;
             }
             _ => return Err(mismatch()),
         }
@@ -453,14 +488,10 @@ pub(crate) fn refine(ty: &ClickHouseTypeInfo, values: &[&Value]) -> ClickHouseTy
             decimal_type(whole, scale)
         }
         TypeKind::DateTime64 { precision: 9, .. } => {
-            let fits = values.iter().all(|value| match value {
-                Value::DateTime(nanos) => i64::try_from(*nanos).is_ok(),
-                _ => true,
-            });
-            if fits {
+            if timestamps(values).all(|nanos| i64::try_from(nanos).is_ok()) {
                 ty.clone()
             } else {
-                ClickHouseTypeInfo::datetime64_utc(6)
+                exact_datetime_type(values)
             }
         }
         TypeKind::Interval(_) => values
@@ -521,7 +552,7 @@ fn map_elements(
                     let items: Vec<_> = values
                         .iter()
                         .filter_map(|value| match value {
-                            Value::Tuple(items) => items.get(i),
+                            Value::Tuple(items) => tuple_item(items, fields, i),
                             _ => None,
                         })
                         .collect();
@@ -531,6 +562,45 @@ fn map_elements(
         )
         .into(),
         _ => ty.clone(),
+    }
+}
+
+fn timestamps<'a>(values: &'a [&Value]) -> impl Iterator<Item = i128> + 'a {
+    values.iter().filter_map(|value| match value {
+        Value::DateTime(nanos) => Some(*nanos),
+        _ => None,
+    })
+}
+
+fn exact_datetime_type(values: &[&Value]) -> ClickHouseTypeInfo {
+    let is_exact =
+        |precision: &u32| timestamps(values).all(|nanos| nanos % nanos_per_tick(*precision) == 0);
+    ClickHouseTypeInfo::datetime64_utc([0, 3, 6].into_iter().find(is_exact).unwrap_or(9))
+}
+
+/// Give each timestamp the lowest precision that holds its value.
+///
+/// The older servers cannot compare a timestamp that has nanoseconds with one after 2262.
+pub(crate) fn lower_precision(ty: &ClickHouseTypeInfo, values: &[&Value]) -> ClickHouseTypeInfo {
+    match ty.kind() {
+        TypeKind::DateTime64 { precision: 9, .. } => exact_datetime_type(values),
+        TypeKind::Nullable(inner) => TypeKind::Nullable(lower_precision(inner, values)).into(),
+        _ => map_elements(ty, values, &lower_precision),
+    }
+}
+
+/// Replace the time zone of each type that receives a timestamp by UTC.
+pub(crate) fn with_utc(ty: &ClickHouseTypeInfo, values: &[&Value]) -> ClickHouseTypeInfo {
+    let timezone = Some("UTC".to_owned());
+    match ty.kind() {
+        TypeKind::DateTime { .. } if timestamps(values).next().is_some() => {
+            TypeKind::DateTime { timezone }.into()
+        }
+        TypeKind::DateTime64 { precision, .. } if timestamps(values).next().is_some() => {
+            ClickHouseTypeInfo::datetime64_utc(*precision)
+        }
+        TypeKind::Nullable(inner) => TypeKind::Nullable(with_utc(inner, values)).into(),
+        _ => map_elements(ty, values, &with_utc),
     }
 }
 
@@ -619,12 +689,30 @@ pub(crate) fn nanos_per_tick(precision: u32) -> i128 {
     10i128.pow(9u32.saturating_sub(precision))
 }
 
+/// Get the item for a field of a tuple type. A struct can have its fields in a different order.
+fn tuple_item<'a>(
+    items: &'a [(Option<&'static str>, Value)],
+    fields: &[(Option<String>, ClickHouseTypeInfo)],
+    index: usize,
+) -> Option<&'a Value> {
+    let have_names = items.len() == fields.len()
+        && items.iter().all(|(name, _)| name.is_some())
+        && fields.iter().all(|(name, _)| name.is_some());
+    let item = if have_names {
+        let name = fields[index].0.as_deref();
+        items.iter().find(|(known, _)| *known == name)
+    } else {
+        items.get(index)
+    };
+    item.map(|(_, value)| value)
+}
+
 fn pairs(items: &[Value]) -> Option<Vec<(&Value, &Value)>> {
     items
         .iter()
         .map(|item| match item {
             Value::Tuple(pair) => match &pair[..] {
-                [key, value] => Some((key, value)),
+                [(_, key), (_, value)] => Some((key, value)),
                 _ => None,
             },
             _ => None,
@@ -688,16 +776,30 @@ fn write_binary_map(
     entries: &[(&Value, &Value)],
     ty: &ClickHouseTypeInfo,
     out: &mut Vec<u8>,
-) -> Result<(), BoxDynError> {
+) -> Result<(), ConvertError> {
     let TypeKind::Map(key_type, value_type) = ty.kind() else {
-        return Err(format!("`{ty}` is not a map").into());
+        return Err(ConvertError::Mismatch(format!("`{ty}` is not a map")));
     };
     write_varint(out, entries.len());
-    for (key, value) in entries {
-        key.write_binary(key_type, out)?;
-        value.write_binary(value_type, out)?;
+    let items = entries
+        .iter()
+        .flat_map(|(key, value)| [(*key, key_type), (*value, value_type)]);
+    write_binary_items(items, out)
+}
+
+/// Write the items of a composite value. An invalid item has priority over a mismatch.
+fn write_binary_items<'a>(
+    items: impl IntoIterator<Item = (&'a Value, &'a ClickHouseTypeInfo)>,
+    out: &mut Vec<u8>,
+) -> Result<(), ConvertError> {
+    let mut result = Ok(());
+    for (item, ty) in items {
+        match item.write_binary(ty, out) {
+            Err(error @ ConvertError::Mismatch(_)) => result = Err(error),
+            other => other?,
+        }
     }
-    Ok(())
+    result
 }
 
 /// Replace each `Map` by a tuple of arrays, which `CAST` can parse from text and convert to a map.
@@ -875,6 +977,44 @@ mod tests {
     }
 
     #[test]
+    fn finds_the_fields_of_a_struct_by_name() {
+        let pair = || Value::Tuple(vec![(Some("a"), int(1)), (Some("b"), int(2))]);
+        assert_eq!(parameter(pair(), "Tuple(b UInt8, a UInt8)"), "(2,1)");
+        assert_eq!(binary(pair(), "Tuple(b UInt8, a UInt8)").unwrap(), [2, 1]);
+        assert_eq!(binary(pair(), "Tuple(UInt8, UInt8)").unwrap(), [1, 2]);
+        assert!(binary(pair(), "Tuple(a UInt8, c UInt8)")
+            .unwrap_err()
+            .contains("\"c\""));
+    }
+
+    #[test]
+    fn checks_values_that_the_server_converts() {
+        let check = |value: Value, ty: &str| value.check(&ty.parse().unwrap()).is_ok();
+        assert!(check(bytes("2024-01-02"), "Date"));
+        assert!(check(int(255), "UInt8"));
+        assert!(!check(int(256), "UInt8"));
+        assert!(!check(Value::Null, "String"));
+
+        // An item that the server must convert does not hide one that is out of range.
+        let items = Value::Array(vec![bytes("1"), int(-1)]);
+        assert!(!check(items, "Array(UInt8)"));
+    }
+
+    #[test]
+    fn lowers_the_precision_of_timestamps() {
+        let nanoseconds = ClickHouseTypeInfo::datetime64_utc(9);
+        for (nanos, expected) in [
+            (1_000_000_000, "DateTime64(0, 'UTC')"),
+            (1_000_000, "DateTime64(3, 'UTC')"),
+            (1_000, "DateTime64(6, 'UTC')"),
+            (1, "DateTime64(9, 'UTC')"),
+        ] {
+            let ty = lower_precision(&nanoseconds, &[&Value::DateTime(nanos)]);
+            assert_eq!(ty, expected.parse().unwrap());
+        }
+    }
+
+    #[test]
     fn formats_timestamps() {
         let nanos = 1_704_067_200_123_456_789;
         let format = |nanos, ty| parameter(Value::DateTime(nanos), ty);
@@ -929,7 +1069,7 @@ mod tests {
             "Tuple(Array(String), Array(Array(Nullable(Int32))))"
         );
 
-        let pairs = Value::Array(vec![Value::Tuple(vec![bytes("a"), int(1)])]);
+        let pairs = Value::Array(vec![Value::Tuple(vec![(None, bytes("a")), (None, int(1))])]);
         assert_eq!(
             parameter(pairs.clone(), "Array(Tuple(String, Int32))"),
             "[('a',1)]"

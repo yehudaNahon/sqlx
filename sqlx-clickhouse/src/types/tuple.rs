@@ -11,7 +11,7 @@ use crate::{ClickHouse, ClickHouseArgumentBuffer, ClickHouseTypeInfo, ClickHouse
 #[doc(hidden)]
 #[derive(Default)]
 pub struct ClickHouseTupleEncoder {
-    values: Vec<Value>,
+    items: Vec<(Option<&'static str>, Value)>,
 }
 
 impl ClickHouseTupleEncoder {
@@ -20,13 +20,37 @@ impl ClickHouseTupleEncoder {
     where
         T: Encode<'q, ClickHouse>,
     {
-        self.values.push(ClickHouseArgumentBuffer::encode(value)?);
+        self.push(None, value)
+    }
+
+    #[doc(hidden)]
+    pub fn encode_field<'q, T>(
+        &mut self,
+        name: &'static str,
+        value: T,
+    ) -> Result<&mut Self, BoxDynError>
+    where
+        T: Encode<'q, ClickHouse>,
+    {
+        self.push(Some(name), value)
+    }
+
+    fn push<'q, T>(
+        &mut self,
+        name: Option<&'static str>,
+        value: T,
+    ) -> Result<&mut Self, BoxDynError>
+    where
+        T: Encode<'q, ClickHouse>,
+    {
+        self.items
+            .push((name, ClickHouseArgumentBuffer::encode(value)?));
         Ok(self)
     }
 
     #[doc(hidden)]
     pub fn finish(self, buf: &mut ClickHouseArgumentBuffer) -> Result<IsNull, BoxDynError> {
-        buf.put(Value::Tuple(self.values))
+        buf.put(Value::Tuple(self.items))
     }
 }
 

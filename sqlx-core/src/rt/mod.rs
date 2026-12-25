@@ -90,6 +90,20 @@ where
     }
 }
 
+/// Like [`spawn()`], but drops the future and returns `None` if there is no runtime.
+pub fn try_spawn<F>(fut: F) -> Option<JoinHandle<F::Output>>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let has_runtime = cfg!(any(feature = "_rt-async-task", feature = "_rt-async-std"));
+
+    #[cfg(feature = "_rt-tokio")]
+    let has_runtime = has_runtime || rt_tokio::available();
+
+    has_runtime.then(|| spawn(fut))
+}
+
 #[track_caller]
 pub fn spawn_blocking<F, R>(f: F) -> JoinHandle<R>
 where

@@ -147,7 +147,9 @@ fn read_nested(reader: &mut Reader<'_>, depth: usize) -> ReadResult<ClickHouseTy
             )))
         }
     };
-    Ok(kind.into())
+    kind.validate()
+        .map(ClickHouseTypeInfo::from)
+        .map_err(ReadError::Invalid)
 }
 
 fn read_list<'r, T>(

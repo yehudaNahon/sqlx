@@ -12,7 +12,7 @@ use crate::error::Error;
 use crate::executor::{Execute, Executor};
 use crate::logger::{InstrumentedStream, QueryLogger};
 use crate::protocol::bind::{bind, BoundStatement};
-use crate::protocol::sql::{self, StatementKind};
+use crate::protocol::sql;
 use crate::{
     ClickHouse, ClickHouseArguments, ClickHouseConnection, ClickHouseQueryResult, ClickHouseRow,
     ClickHouseStatement, ClickHouseTypeInfo,
@@ -22,13 +22,10 @@ type StreamItem = Either<ClickHouseQueryResult, ClickHouseRow>;
 
 impl ClickHouseConnection {
     /// Run a statement with arguments, or a script of statements without arguments.
-    ///
-    /// `only_first` tells the server that the caller needs only the first row of the result.
     pub(crate) fn run(
         &mut self,
         sql: SqlStr,
         arguments: Result<Option<ClickHouseArguments>, Error>,
-        only_first: bool,
     ) -> impl Stream<Item = Result<StreamItem, Error>> + Send + '_ {
         let mut logger = QueryLogger::new(sql, self.inner.options.log_settings.clone())
             .with_db_system_name("clickhouse");
@@ -52,20 +49,18 @@ impl ClickHouseConnection {
                     .collect(),
             };
 
-            let can_limit = only_first && !self.inner.server.is_locked;
             for query in queries {
-                let query = if can_limit && query.kind() == StatementKind::Select {
-                    query.setting("limit", 1)
-                } else {
-                    query
-                };
-
+                let changes_permissions = query.changes_permissions();
                 let response = self.inner.execute(query).await?;
                 if let Some(mut rows) = self.inner.rows(&response).await? {
                     while let Some(row) = self.inner.next_row(&mut rows).await? {
                         logger.increment_rows_returned();
                         r#yield!(Either::Right(row));
                     }
+                }
+
+                if changes_permissions {
+                    self.inner.identify_server_again().await?;
                 }
 
                 logger.increase_rows_affected(response.result.rows_affected);
@@ -90,7 +85,7 @@ impl<'c> Executor<'c> for &'c mut ClickHouseConnection {
         E: 'q,
     {
         let arguments = query.take_arguments().map_err(Error::Encode);
-        Box::pin(self.run(query.sql(), arguments, false))
+        Box::pin(self.run(query.sql(), arguments))
     }
 
     fn fetch_optional<'e, 'q, E>(
@@ -107,7 +102,7 @@ impl<'c> Executor<'c> for &'c mut ClickHouseConnection {
         let sql = query.sql();
 
         Box::pin(async move {
-            let mut stream = pin!(self.run(sql, arguments, true));
+            let mut stream = pin!(self.run(sql, arguments));
             while let Some(item) = stream.try_next().await? {
                 if let Either::Right(row) = item {
                     return Ok(Some(row));

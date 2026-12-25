@@ -4,7 +4,9 @@ use std::ops::Range;
 use crate::arguments::{Argument, ClickHouseArguments};
 use crate::error::Error;
 use crate::protocol::sql::{self, StatementKind, Token};
-use crate::protocol::value::{conversions, without_maps, TextFormat, Value};
+use crate::protocol::value::{
+    conversions, lower_precision, with_utc, without_maps, TextFormat, Value,
+};
 use crate::type_info::{ClickHouseTypeInfo, TypeKind};
 
 /// The longest form field to send.
@@ -46,6 +48,7 @@ pub(crate) fn bind(
     floats_as_strings: bool,
 ) -> Result<BoundStatement, Error> {
     let segments = parse(sql, &arguments.values)?;
+    check(&segments, &arguments.values)?;
 
     if arguments.values.len() <= MAX_PARAMETERS {
         let bound = render_parameters(sql, &segments, &arguments.values, floats_as_strings);
@@ -104,7 +107,7 @@ fn parse<'a>(sql: &'a str, arguments: &[Argument]) -> Result<Vec<Segment<'a>>, E
             Token::Placeholder => None,
             Token::Parameter { name, ty } => Some((name, ty)),
             _ => {
-                in_values |= is_insert && depth == 0 && token.is_word("VALUES");
+                in_values |= is_insert && depth == 0 && token == Token::Values;
                 continue;
             }
         };
@@ -161,6 +164,36 @@ fn parse<'a>(sql: &'a str, arguments: &[Argument]) -> Result<Vec<Segment<'a>>, E
     Ok(segments)
 }
 
+/// Make sure that the parameters can hold their values, because the server does not.
+fn check(segments: &[Segment<'_>], arguments: &[Argument]) -> Result<(), Error> {
+    for segment in segments {
+        if let Segment::Argument {
+            index, declared, ..
+        } = segment
+        {
+            let argument = &arguments[*index];
+            let ty = declared.as_ref().map_or(&argument.ty, |(_, ty)| ty);
+            argument.value.check(ty).map_err(|error| {
+                let name = match declared {
+                    Some((name, _)) => format!("`{name}`"),
+                    None => format!("number {}", index + 1),
+                };
+                Error::Encode(format!("cannot bind the parameter {name}: {error}").into())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Get the type of a `?` parameter. A table with a `Dynamic` column stores the type of the value.
+fn argument_type(argument: &Argument, in_values: bool) -> ClickHouseTypeInfo {
+    if in_values {
+        argument.ty.clone()
+    } else {
+        lower_precision(&argument.ty, &[&argument.value])
+    }
+}
+
 fn render_parameters(
     sql: &str,
     segments: &[Segment<'_>],
@@ -183,10 +216,13 @@ fn render_parameters(
             } => {
                 let argument = &arguments[*index];
                 let (name, ty) = match declared {
-                    Some((name, ty)) => ((*name).to_owned(), ty),
-                    None => (format!("_sqlx_{}", index + 1), &argument.ty),
+                    Some((name, ty)) => ((*name).to_owned(), ty.clone()),
+                    None => (
+                        format!("_sqlx_{}", index + 1),
+                        argument_type(argument, *in_values),
+                    ),
                 };
-                let types = conversions(ty, &argument.value, floats_as_strings);
+                let types = conversions(&ty, &argument.value, floats_as_strings);
                 write_expression(&mut bound.sql, &types, *in_values, |out, ty| {
                     out.extend_from_slice(format!("{{{name}:{ty}}}").as_bytes());
                 });
@@ -254,8 +290,11 @@ fn render_literals(
                 in_values,
             } => {
                 let argument = &arguments[*index];
-                let ty = declared.as_ref().map_or(&argument.ty, |(_, ty)| ty);
-                let types = conversions(ty, &argument.value, floats_as_strings);
+                let ty = match declared {
+                    Some((_, ty)) => ty.clone(),
+                    None => argument_type(argument, *in_values),
+                };
+                let types = conversions(&ty, &argument.value, floats_as_strings);
                 write_expression(&mut out, &types, *in_values, |out, ty| {
                     write_literal(&argument.value, ty, out);
                 });
@@ -281,10 +320,13 @@ fn write_literal(value: &Value, ty: &ClickHouseTypeInfo, out: &mut Vec<u8>) {
         }
         Value::Null => write_cast(out, ty, |out| out.extend_from_slice(b"NULL")),
         _ => {
+            // `CAST` does not accept a negative number for a timestamp. The text of a date depends on
+            // the time zone.
+            let utc = with_utc(ty, &[value]);
             let mut text = Vec::new();
-            value.write_text(ty, TextFormat::Cast, &mut text);
+            value.write_text(&utc, TextFormat::Cast, &mut text);
 
-            let intermediate = without_maps(ty);
+            let intermediate = without_maps(&utc);
             if intermediate == *ty {
                 write_cast(out, ty, |out| sql::write_string_literal(&text, out));
             } else {

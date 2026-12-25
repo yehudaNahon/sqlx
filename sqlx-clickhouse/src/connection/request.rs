@@ -14,9 +14,8 @@ use super::http::{self, Body, BodySender, HttpStream};
 use super::response::{BodyReader, RowReader};
 use super::{ConnectionInner, RunningQuery, Server};
 use crate::error::{error_codes, Error};
-use crate::protocol::sql::{self, StatementKind};
+use crate::protocol::sql::{self, StatementKind, Token};
 use crate::row::Row;
-use crate::type_info::TypeKind;
 use crate::{ClickHouseDatabaseError, ClickHouseQueryResult};
 
 const RESULT_FORMAT: &str = "RowBinaryWithNamesAndTypes";
@@ -66,8 +65,15 @@ impl Query {
         }
     }
 
-    pub(crate) fn kind(&self) -> StatementKind {
-        self.kind
+    /// Returns `true` if the statement can change whether the user can change settings.
+    pub(super) fn changes_permissions(&self) -> bool {
+        let is_related = |token: Token<'_>| {
+            ["execute", "profile", "readonly", "role"]
+                .iter()
+                .any(|word| token.is_word(word))
+        };
+        self.kind == StatementKind::Session
+            && sql::tokens(&String::from_utf8_lossy(&self.sql)).any(|(_, token)| is_related(token))
     }
 
     pub(crate) fn parameters(mut self, parameters: Vec<(String, Vec<u8>)>) -> Self {
@@ -243,17 +249,9 @@ impl ConnectionInner {
 
         let body = self.body(response);
         let json_is_text = self.server.sends_json_as_text();
-        let rows = RowReader::new(body, self.http_mut()?).await?;
-
-        let mut columns = rows.columns.columns.iter();
-        match columns.find(|c| c.type_info.contains(&|kind| *kind == TypeKind::Json)) {
-            Some(column) if !json_is_text => Err(err_protocol!(
-                "cannot decode the `JSON` value of the column {:?}: the server is too old, or the \
-                 user cannot change settings; use `toString()` or `toJSONString()` in the query",
-                &*column.name
-            )),
-            _ => Ok(Some(rows)),
-        }
+        RowReader::new(body, json_is_text, self.http_mut()?)
+            .await
+            .map(Some)
     }
 
     pub(crate) fn body(&self, response: &Response) -> BodyReader {
@@ -411,6 +409,14 @@ impl ConnectionInner {
         })
     }
 
+    /// Find out if the user can still change settings, after a statement that can change that.
+    pub(super) async fn identify_server_again(&mut self) -> Result<(), Error> {
+        // The server rejects a query with settings if the user cannot change them.
+        self.server.is_locked = true;
+        self.server = self.identify_server().await?;
+        Ok(())
+    }
+
     /// Create a server session, with the database and the settings of the options.
     async fn open_session(&mut self) -> Result<(), Error> {
         if self.session_id.is_some() {
@@ -498,12 +504,13 @@ impl ConnectionInner {
         if let Some(http) = &mut self.http {
             let is_settled = if http.is_idle() {
                 true
-            } else if running.is_read_only {
+            } else if running.is_read_only && !self.transaction.is_active() {
                 rt::timeout(DRAIN_TIMEOUT, http.drain(DRAIN_LIMIT))
                     .await
                     .unwrap_or(false)
             } else {
-                // The statement can change data, so it must run to its end.
+                // The statement can change data, or its end would also end the transaction. So it
+                // must run to its end.
                 http.drain(usize::MAX).await
             };
             if is_settled {

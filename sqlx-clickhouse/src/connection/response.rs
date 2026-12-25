@@ -10,8 +10,8 @@ use sqlx_core::HashMap;
 use super::http::{self, HttpStream};
 use crate::column::Columns;
 use crate::error::Error;
-use crate::protocol::reader::{ReadError, ReadResult, Reader};
-use crate::type_info::ClickHouseTypeInfo;
+use crate::protocol::reader::{ReadError, ReadResult, Reader, JSON_ERROR};
+use crate::type_info::{ClickHouseTypeInfo, TypeKind};
 use crate::{ClickHouseDatabaseError, ClickHouseRow};
 
 /// An exception text is not longer than this. More data after a marker that is not unique shows
@@ -187,11 +187,16 @@ impl BodyReader {
 pub(super) struct RowReader {
     body: BodyReader,
     pub(super) columns: Columns,
+    json_is_text: bool,
     ends: Vec<usize>,
 }
 
 impl RowReader {
-    pub(super) async fn new(mut body: BodyReader, http: &mut HttpStream) -> Result<Self, Error> {
+    pub(super) async fn new(
+        mut body: BodyReader,
+        json_is_text: bool,
+        http: &mut HttpStream,
+    ) -> Result<Self, Error> {
         let mut known_types = HashMap::new();
         let header = body
             .read(http, |data| read_header(data, &mut known_types))
@@ -203,9 +208,27 @@ impl RowReader {
             }
             None => Columns::default(),
         };
+
+        for column in columns.columns.iter() {
+            if !json_is_text && column.type_info.contains(&|kind| *kind == TypeKind::Json) {
+                return Err(err_protocol!(
+                    "cannot decode the column {:?}: {JSON_ERROR}",
+                    &*column.name
+                ));
+            }
+        }
+        let mut sizes = columns.columns.iter().map(|c| c.type_info.fixed_size());
+        let has_no_data = !columns.columns.is_empty() && sizes.all(|size| size == Some(0));
+        if has_no_data {
+            return Err(err_protocol!(
+                "cannot count the rows of a result that has only empty tuples"
+            ));
+        }
+
         Ok(Self {
             body,
             columns,
+            json_is_text,
             ends: Vec::new(),
         })
     }
@@ -217,6 +240,7 @@ impl RowReader {
         let Self {
             body,
             columns,
+            json_is_text,
             ends,
         } = self;
 
@@ -224,6 +248,7 @@ impl RowReader {
         let read_row = |data: &[u8]| {
             for column in &columns.columns[ends.len()..] {
                 let mut reader = Reader::new(&data[ends.last().copied().unwrap_or(0)..]);
+                reader.json_is_text = *json_is_text;
                 reader.skip(&column.type_info)?;
                 ends.push(data.len() - reader.remaining());
             }

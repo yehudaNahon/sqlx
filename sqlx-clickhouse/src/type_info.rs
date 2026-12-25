@@ -80,6 +80,22 @@ pub(crate) enum TypeKind {
 }
 
 impl TypeKind {
+    /// Reject parameters that are out of the range of the type.
+    pub(crate) fn validate(self) -> Result<Self, String> {
+        let is_valid = match self {
+            Self::Decimal { precision, scale } => {
+                (1..=MAX_DECIMAL_PRECISION).contains(&precision) && scale <= precision
+            }
+            Self::DateTime64 { precision, .. } | Self::Time64 { precision } => precision <= 9,
+            _ => true,
+        };
+        if is_valid {
+            Ok(self)
+        } else {
+            Err(format!("the type `{self}` is not valid"))
+        }
+    }
+
     fn fixed_size(&self) -> Option<usize> {
         Some(match self {
             Self::Nothing => 0,
@@ -107,6 +123,8 @@ impl TypeKind {
         })
     }
 }
+
+const MAX_DECIMAL_PRECISION: u32 = 153;
 
 /// The width of the integer that stores a decimal of this precision.
 pub(crate) fn decimal_bytes(precision: u32) -> usize {

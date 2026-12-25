@@ -17,16 +17,30 @@ pub(crate) enum ReadError {
 
 pub(crate) type ReadResult<T> = Result<T, ReadError>;
 
+pub(crate) const JSON_ERROR: &str = "the server sends `JSON` values in a format without \
+    documentation, because it is too old or the user cannot change settings; use `toString()` or \
+    `toJSONString()` in the query";
+
+/// The largest number of elements that have no data, such as `Tuple()`.
+///
+/// The size of the data limits the number of the other elements.
+const MAX_EMPTY_ELEMENTS: usize = 1 << 20;
+
 /// Reads values in the `RowBinary` format.
 #[derive(Clone)]
 pub(crate) struct Reader<'r> {
     buf: &'r [u8],
     depth: usize,
+    pub(crate) json_is_text: bool,
 }
 
 impl<'r> Reader<'r> {
     pub(crate) fn new(buf: &'r [u8]) -> Self {
-        Self { buf, depth: 0 }
+        Self {
+            buf,
+            depth: 0,
+            json_is_text: true,
+        }
     }
 
     pub(crate) fn remaining(&self) -> usize {
@@ -87,6 +101,7 @@ impl<'r> Reader<'r> {
         if let Some(size) = fixed {
             let len = size
                 .checked_mul(count)
+                .filter(|_| size > 0 || count <= MAX_EMPTY_ELEMENTS)
                 .ok_or_else(|| ReadError::Invalid(format!("length {count} is too large")))?;
             return self.take(len).map(|_| ());
         }
@@ -111,6 +126,9 @@ impl<'r> Reader<'r> {
         }
 
         match ty.kind() {
+            TypeKind::Json if !self.json_is_text => {
+                return Err(ReadError::Invalid(JSON_ERROR.into()));
+            }
             TypeKind::String | TypeKind::Json => {
                 self.bytes()?;
             }
@@ -271,14 +289,18 @@ mod tests {
 
     #[test]
     fn does_not_loop_over_zero_sized_elements() {
+        Reader::new(&[3]).skip(&ty("Array(Tuple())")).unwrap();
+
         let mut data = Vec::new();
         write_varint(&mut data, usize::MAX);
-        let mut reader = Reader::new(&data);
-        reader.skip(&ty("Array(Tuple(Nothing, Nothing))")).unwrap();
-        assert_eq!(reader.remaining(), 0);
-
-        let error = Reader::new(&data).skip(&ty("Array(UInt64)"));
-        assert!(matches!(error, Err(ReadError::Invalid(_))));
+        for name in [
+            "Array(Tuple())",
+            "Map(Tuple(), Tuple(Nothing))",
+            "Array(UInt64)",
+        ] {
+            let error = Reader::new(&data).skip(&ty(name));
+            assert!(matches!(error, Err(ReadError::Invalid(_))), "{name}");
+        }
     }
 
     #[test]
@@ -315,6 +337,18 @@ mod tests {
             Reader::new(&data).skip(&ty("Dynamic")),
             Err(ReadError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn rejects_json_in_an_unknown_format() {
+        let data = [0x30, 0, 0, 0, 0, 0, 0, 0, 2, b'{', b'}'];
+        let mut reader = Reader::new(&data);
+        reader.skip(&ty("Dynamic")).unwrap();
+
+        let mut reader = Reader::new(&data);
+        reader.json_is_text = false;
+        let error = reader.skip(&ty("Dynamic")).unwrap_err().to_string();
+        assert!(error.contains("toJSONString()"), "{error}");
     }
 
     #[test]
