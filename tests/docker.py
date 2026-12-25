@@ -1,6 +1,7 @@
 import subprocess
 import sys
 import time
+import urllib.request
 from os import path
 import shutil
 
@@ -18,6 +19,31 @@ def docker_compose_command():
     if shutil.which("docker"):
         return ["docker", "compose"]
     return None
+
+
+def find_host_port(container_id, port):
+    format_arg = f"{{{{(index (index .NetworkSettings.Ports \"{port}/tcp\") 0).HostPort}}}}"
+    res = subprocess.run(
+        ["docker", "inspect", "-f", format_arg, container_id],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=dir_tests,
+    )
+
+    if res.returncode != 0:
+        print(res.stderr, file=sys.stderr)
+
+    return int(res.stdout.decode().strip())
+
+
+def wait_for_clickhouse(port):
+    for _ in range(60):
+        try:
+            with urllib.request.urlopen(f"http://localhost:{port}/ping", timeout=1):
+                return
+        except OSError:
+            time.sleep(1)
+    raise RuntimeError("ClickHouse did not start")
 
 
 def start_database(driver, database, cwd, port=None):
@@ -79,19 +105,10 @@ def start_database(driver, database, cwd, port=None):
     else:
         raise NotImplementedError
 
-    # find port
-    format_arg = f"{{{{(index (index .NetworkSettings.Ports \"{port}/tcp\") 0).HostPort}}}}"
-    res = subprocess.run(
-        ["docker", "inspect", "-f", format_arg, container_id],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        cwd=dir_tests,
-    )
+    port = find_host_port(container_id, port)
 
-    if res.returncode != 0:
-        print(res.stderr, file=sys.stderr)
-
-    port = int(res.stdout.decode().strip())
+    if driver.startswith("clickhouse"):
+        wait_for_clickhouse(find_host_port(container_id, 8123))
 
     # need additional permissions to connect to MySQL when using SSL
     if driver.startswith("mysql") or driver.startswith("mariadb"):
