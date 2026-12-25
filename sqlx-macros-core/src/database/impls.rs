@@ -55,6 +55,9 @@ macro_rules! impl_prepare_describe_connection {
 
 // The paths below will also be emitted from the macros, so they need to match the final facade.
 mod sqlx {
+    #[cfg(feature = "clickhouse")]
+    pub use sqlx_clickhouse as clickhouse;
+
     #[cfg(feature = "mysql")]
     pub use sqlx_mysql as mysql;
 
@@ -66,6 +69,12 @@ mod sqlx {
 }
 
 // NOTE: type mappings have been moved to `src/type_checking.rs` in their respective driver crates.
+#[cfg(feature = "clickhouse")]
+impl_database_ext! {
+    sqlx::clickhouse::ClickHouse,
+    row: sqlx::clickhouse::ClickHouseRow,
+}
+
 #[cfg(feature = "mysql")]
 impl_database_ext! {
     sqlx::mysql::MySql,

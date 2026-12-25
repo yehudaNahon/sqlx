@@ -44,6 +44,14 @@ pub use sqlx_core::error::{self, Error, Result};
 #[cfg(feature = "migrate")]
 pub use sqlx_core::migrate;
 
+#[cfg(feature = "clickhouse")]
+#[cfg_attr(docsrs, doc(cfg(feature = "clickhouse")))]
+#[doc(inline)]
+pub use sqlx_clickhouse::{
+    self as clickhouse, ClickHouse, ClickHouseConnection, ClickHouseExecutor, ClickHousePool,
+    ClickHouseTransaction,
+};
+
 #[cfg(feature = "mysql")]
 #[cfg_attr(docsrs, doc(cfg(feature = "mysql")))]
 #[doc(inline)]
@@ -117,6 +125,7 @@ pub use sqlx_core::rt as __rt;
 ///  * Postgres: [postgres::types]
 ///  * MySQL: [mysql::types]
 ///  * SQLite: [sqlite::types]
+///  * ClickHouse: [clickhouse::types]
 ///
 /// Any external types that have had [`Type`] implemented for, are re-exported in this module
 /// for convenience as downstream users need to use a compatible version of the external crate

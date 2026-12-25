@@ -1,0 +1,516 @@
+//! A tokenizer for the parts of ClickHouse SQL that the driver must understand.
+
+use std::ops::Range;
+
+use memchr::memmem;
+
+use crate::protocol::type_parser;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Token<'a> {
+    /// A keyword, an unquoted identifier or a number.
+    Word(&'a str),
+    Open,
+    Close,
+    Semicolon,
+    /// `?`
+    Placeholder,
+    /// `??`, which stands for a literal `?`.
+    EscapedPlaceholder,
+    /// `{name:Type}`
+    Parameter {
+        name: &'a str,
+        ty: &'a str,
+    },
+    /// The inline data that follows `INSERT … FORMAT <name>`.
+    Data,
+    Other,
+}
+
+impl Token<'_> {
+    pub(crate) fn is_word(&self, word: &str) -> bool {
+        matches!(self, Token::Word(w) if w.eq_ignore_ascii_case(word))
+    }
+}
+
+/// An iterator over the tokens of a query. It skips white space and comments.
+pub(crate) struct Tokens<'a> {
+    sql: &'a str,
+    pos: usize,
+    depth: usize,
+    is_insert: Option<bool>,
+    state: FormatState,
+    data_follows: bool,
+}
+
+/// Tracks the position of a `FORMAT` clause.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FormatState {
+    Start,
+    /// The next word is the name of a table or a column, not a keyword.
+    Name,
+    /// The next word is the name of a format.
+    Format,
+}
+
+pub(crate) fn tokens(sql: &str) -> Tokens<'_> {
+    Tokens {
+        sql,
+        pos: 0,
+        depth: 0,
+        is_insert: None,
+        state: FormatState::Start,
+        data_follows: false,
+    }
+}
+
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || !byte.is_ascii()
+}
+
+impl<'a> Tokens<'a> {
+    fn rest(&self) -> &'a [u8] {
+        &self.sql.as_bytes()[self.pos..]
+    }
+
+    fn skip_past(&mut self, needle: &[u8]) {
+        self.pos = match memmem::find(self.rest(), needle) {
+            Some(index) => self.pos + index + needle.len(),
+            None => self.sql.len(),
+        };
+    }
+
+    fn skip_whitespace_and_comments(&mut self) {
+        loop {
+            match self.rest() {
+                [b, ..] if b.is_ascii_whitespace() => self.pos += 1,
+                [b'-', b'-', ..] | [b'/', b'/', ..] | [b'#', b' ' | b'!', ..] => {
+                    self.skip_past(b"\n")
+                }
+                [b'/', b'*', ..] => self.skip_block_comment(),
+                _ => return,
+            }
+        }
+    }
+
+    fn skip_block_comment(&mut self) {
+        let mut depth = 0usize;
+        loop {
+            match self.rest() {
+                [] => return,
+                [b'/', b'*', ..] => {
+                    depth += 1;
+                    self.pos += 2;
+                }
+                [b'*', b'/', ..] => {
+                    depth -= 1;
+                    self.pos += 2;
+                    if depth == 0 {
+                        return;
+                    }
+                }
+                _ => self.pos += 1,
+            }
+        }
+    }
+
+    fn skip_quoted(&mut self, quote: u8) {
+        self.pos += 1;
+        loop {
+            match self.rest() {
+                [] => return,
+                [b'\\', _, ..] => self.pos += 2,
+                [b, next, ..] if *b == quote && *next == quote => self.pos += 2,
+                [b, ..] => {
+                    self.pos += 1;
+                    if *b == quote {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn skip_word(&mut self) {
+        while self.rest().first().is_some_and(|b| is_word_byte(*b)) {
+            self.pos += 1;
+        }
+    }
+
+    /// Skips `$tag$ … $tag$`. Returns `false` if there is no such string at this position.
+    fn skip_heredoc(&mut self) -> bool {
+        let rest = self.rest();
+        let Some(tag_len) = memchr::memchr(b'$', &rest[1..]).map(|index| index + 2) else {
+            return false;
+        };
+        let tag = &rest[..tag_len];
+        let is_tag = tag[1..tag_len - 1]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+        let Some(end) = memmem::find(&rest[tag_len..], tag).filter(|_| is_tag) else {
+            return false;
+        };
+        self.pos += tag_len + end + tag_len;
+        true
+    }
+
+    /// Reads `{name:Type}`. Other braces are a map literal or a syntax error.
+    fn parameter(&mut self) -> Option<Token<'a>> {
+        let start = self.pos + 1;
+        let body = &self.sql[start..];
+        let colon = body.find(':')?;
+        let name = body[..colon].trim();
+        let is_identifier = !name.is_empty()
+            && !name.as_bytes()[0].is_ascii_digit()
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !is_identifier {
+            return None;
+        }
+
+        let mut lookahead = tokens(self.sql);
+        lookahead.pos = start + colon + 1;
+        let type_start = lookahead.pos;
+        loop {
+            match lookahead.rest() {
+                [] => return None,
+                [b'}', ..] => break,
+                [b @ (b'\'' | b'`' | b'"'), ..] => lookahead.skip_quoted(*b),
+                _ => lookahead.pos += 1,
+            }
+        }
+        let ty = self.sql[type_start..lookahead.pos].trim();
+        self.pos = lookahead.pos + 1;
+        Some(Token::Parameter { name, ty })
+    }
+}
+
+impl<'a> Iterator for Tokens<'a> {
+    type Item = (Range<usize>, Token<'a>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.data_follows {
+            self.data_follows = false;
+            let start = self.pos;
+            self.pos = self.sql.len();
+            return (start < self.pos).then_some((start..self.pos, Token::Data));
+        }
+
+        self.skip_whitespace_and_comments();
+        let start = self.pos;
+
+        let token = match *self.rest() {
+            [] => return None,
+            [b'?', b'?', ..] => {
+                self.pos += 2;
+                Token::EscapedPlaceholder
+            }
+            [b'$', ..] if self.skip_heredoc() => Token::Other,
+            [byte, ..] => match byte {
+                b'\'' | b'"' | b'`' => {
+                    self.skip_quoted(byte);
+                    Token::Other
+                }
+                _ if is_word_byte(byte) => {
+                    self.skip_word();
+                    Token::Word(&self.sql[start..self.pos])
+                }
+                b'{' => self.parameter().unwrap_or_else(|| {
+                    self.pos += 1;
+                    Token::Other
+                }),
+                _ => {
+                    self.pos += 1;
+                    match byte {
+                        b'?' => Token::Placeholder,
+                        b'(' => {
+                            self.depth += 1;
+                            Token::Open
+                        }
+                        b')' => {
+                            self.depth = self.depth.saturating_sub(1);
+                            Token::Close
+                        }
+                        b';' => Token::Semicolon,
+                        _ => Token::Other,
+                    }
+                }
+            },
+        };
+
+        let state = std::mem::replace(&mut self.state, FormatState::Start);
+        match token {
+            Token::Semicolon => self.is_insert = None,
+            Token::Other if self.sql.as_bytes()[start] == b'.' => self.state = FormatState::Name,
+            Token::Word(word) if self.is_insert.is_none() => {
+                self.is_insert = Some(word.eq_ignore_ascii_case("INSERT"));
+            }
+            Token::Word(_) if self.is_insert == Some(true) && self.depth == 0 => {
+                if state == FormatState::Format {
+                    self.data_follows = !token.is_word("VALUES");
+                } else if token.is_word("INTO") || token.is_word("TABLE") {
+                    self.state = FormatState::Name;
+                } else if state == FormatState::Start && token.is_word("FORMAT") {
+                    self.state = FormatState::Format;
+                }
+            }
+            _ => {}
+        }
+
+        Some((start..self.pos, token))
+    }
+}
+
+/// Split a script into statements. The result does not include empty statements.
+pub(crate) fn split(sql: &str) -> Vec<&str> {
+    let mut statements = Vec::new();
+    let mut start = None;
+    let mut end = 0;
+    for (range, token) in tokens(sql) {
+        if token == Token::Semicolon {
+            statements.extend(start.take().map(|start| &sql[start..end]));
+        } else {
+            start.get_or_insert(range.start);
+            end = range.end;
+        }
+    }
+    statements.extend(start.map(|start| &sql[start..end]));
+    statements
+}
+
+/// Get an `INSERT` statement without the values or the inline data.
+pub(crate) fn before_data(sql: &str) -> &str {
+    let mut depth = 0usize;
+    for (range, token) in tokens(sql) {
+        match token {
+            Token::Open => depth += 1,
+            Token::Close => depth = depth.saturating_sub(1),
+            Token::Data => return &sql[..range.start],
+            _ if depth == 0 && token.is_word("VALUES") => return &sql[..range.end],
+            _ => {}
+        }
+    }
+    sql
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StatementKind {
+    /// A query that returns rows and does not change data.
+    Select,
+    /// Another statement that does not change data, such as `SHOW`.
+    Metadata,
+    Insert,
+    /// A statement that changes the state of the session.
+    Session,
+    Other,
+}
+
+impl StatementKind {
+    pub(crate) fn is_read_only(self) -> bool {
+        matches!(self, Self::Select | Self::Metadata)
+    }
+}
+
+pub(crate) fn kind(sql: &str) -> StatementKind {
+    let mut depth = 0usize;
+    let mut words = tokens(sql).filter_map(|(_, token)| {
+        match token {
+            Token::Open => depth += 1,
+            Token::Close => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        match token {
+            Token::Word(word) => Some((depth, word.to_ascii_uppercase())),
+            _ => None,
+        }
+    });
+
+    let Some((_, first)) = words.next() else {
+        return StatementKind::Other;
+    };
+    match &*first {
+        "SELECT" | "FROM" => StatementKind::Select,
+        "WITH" => {
+            if words.any(|(depth, word)| depth == 0 && word == "INSERT") {
+                StatementKind::Insert
+            } else {
+                StatementKind::Select
+            }
+        }
+        "SHOW" | "DESCRIBE" | "DESC" | "EXISTS" | "EXPLAIN" => StatementKind::Metadata,
+        "INSERT" => StatementKind::Insert,
+        "SET" | "USE" | "BEGIN" | "START" | "COMMIT" | "ROLLBACK" | "EXECUTE" => {
+            StatementKind::Session
+        }
+        "CREATE" | "ATTACH" | "DROP" => {
+            let is_temporary = words
+                .take(4)
+                .take_while(|(_, word)| !matches!(&**word, "TABLE" | "VIEW" | "DATABASE"))
+                .any(|(_, word)| word == "TEMPORARY");
+            if is_temporary {
+                StatementKind::Session
+            } else {
+                StatementKind::Other
+            }
+        }
+        _ => StatementKind::Other,
+    }
+}
+
+/// Write `value` as a string literal.
+pub(crate) fn write_string_literal(value: &[u8], out: &mut Vec<u8>) {
+    out.push(b'\'');
+    for byte in value {
+        match byte {
+            b'\'' | b'\\' => out.extend([b'\\', *byte]),
+            0 => out.extend_from_slice(b"\\0"),
+            _ => out.push(*byte),
+        }
+    }
+    out.push(b'\'');
+}
+
+/// Write `value` as the text of a query parameter, which the server reads as a TSV field.
+pub(crate) fn escape_parameter(value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(value.len());
+    for byte in value {
+        match byte {
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            0 => out.extend_from_slice(b"\\0"),
+            _ => out.push(*byte),
+        }
+    }
+    out
+}
+
+/// Quote a name so that it is safe to use as an identifier in a query.
+pub(crate) fn quote_identifier(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 2);
+    crate::type_info::write_quoted(&mut out, '`', name)
+        .expect("BUG: writing to a `String` does not fail");
+    out
+}
+
+/// Quote a table name that can have a database name before it.
+pub(crate) fn quote_table_name(name: &str) -> String {
+    let mut parts = Vec::new();
+    let mut rest = name;
+    loop {
+        let (part, tail) = match type_parser::unquote(rest) {
+            Some((part, len)) => (part, &rest[len..]),
+            None => {
+                let end = rest.find('.').unwrap_or(rest.len());
+                (rest[..end].to_owned(), &rest[end..])
+            }
+        };
+        parts.push(quote_identifier(&part));
+        match tail.strip_prefix('.') {
+            Some(tail) => rest = tail,
+            None => return parts.join("."),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn placeholders(sql: &str) -> usize {
+        tokens(sql)
+            .filter(|(_, token)| *token == Token::Placeholder)
+            .count()
+    }
+
+    #[test]
+    fn finds_placeholders_outside_literals_and_comments() {
+        for (sql, count) in [
+            ("SELECT ?, ?", 2),
+            ("SELECT '?', \"?\", `?`, ?", 1),
+            (r"SELECT 'it\'s ?', 'it''s ?', ?", 1),
+            ("SELECT 1 -- ?\n, ?", 1),
+            ("SELECT 1 // ?\n, ?", 1),
+            ("SELECT 1 # ?\n, ?", 1),
+            ("SELECT /* ? /* ? */ ? */ ?", 1),
+            ("SELECT $tag$ ? $ ' $tag$, $$?$$, ?", 1),
+            ("SELECT a ?? b : c, ?", 1),
+            ("SELECT {'?': ?}", 1),
+            ("SELECT 'unterminated ?", 0),
+        ] {
+            assert_eq!(placeholders(sql), count, "{sql}");
+        }
+    }
+
+    #[test]
+    fn finds_native_parameters() {
+        let parameters: Vec<_> = tokens(
+            "SELECT {id: UInt64}, {e:Enum8('}' = 1)}, {'a': 1}, {1:2}, '{x:Int8}', { t : Date }",
+        )
+        .filter_map(|(_, token)| match token {
+            Token::Parameter { name, ty } => Some((name, ty)),
+            _ => None,
+        })
+        .collect();
+        assert_eq!(
+            parameters,
+            [("id", "UInt64"), ("e", "Enum8('}' = 1)"), ("t", "Date")]
+        );
+    }
+
+    #[test]
+    fn splits_scripts() {
+        assert_eq!(
+            split("CREATE TABLE a (x String DEFAULT ';'); -- one;\n\n;SELECT 1;  /* end; */"),
+            ["CREATE TABLE a (x String DEFAULT ';')", "SELECT 1"]
+        );
+        assert!(split(" -- nothing\n ; ").is_empty());
+    }
+
+    #[test]
+    fn does_not_split_inline_data() {
+        let sql = "INSERT INTO t FORMAT JSONEachRow {\"a\": \"x;y ? '\"}\n{\"a\": 2}";
+        assert_eq!(split(sql), [sql]);
+        assert_eq!(placeholders(sql), 0);
+
+        assert_eq!(
+            split("INSERT INTO t FORMAT Values (1); SELECT 2"),
+            ["INSERT INTO t FORMAT Values (1)", "SELECT 2"]
+        );
+        for table in ["format", "db.format", "TABLE format"] {
+            let sql = format!("INSERT INTO {table} SELECT ?; SELECT 2");
+            assert_eq!(split(&sql).len(), 2, "{sql}");
+            assert_eq!(placeholders(&sql), 1, "{sql}");
+        }
+    }
+
+    #[test]
+    fn classifies_statements() {
+        use StatementKind::*;
+        for (sql, expected) in [
+            ("/* x */ select 1", Select),
+            ("(SELECT 1) UNION ALL (SELECT 2)", Select),
+            ("WITH 1 AS insert_id SELECT insert_id", Select),
+            ("WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x", Insert),
+            ("INSERT INTO t VALUES (1)", Insert),
+            ("SHOW TABLES", Metadata),
+            ("EXPLAIN INSERT INTO t VALUES", Metadata),
+            ("SET max_threads = 1", Session),
+            ("CREATE TEMPORARY TABLE t (a Int8)", Session),
+            ("CREATE OR REPLACE TEMPORARY TABLE t (a Int8)", Session),
+            ("CREATE TABLE temporary (a Int8)", Other),
+            ("ALTER TABLE t DELETE WHERE 1", Other),
+            ("", Other),
+        ] {
+            assert_eq!(kind(sql), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn quotes_names() {
+        assert_eq!(quote_identifier("a`b\\"), r"`a\`b\\`");
+        assert_eq!(quote_table_name("db.t"), "`db`.`t`");
+        assert_eq!(quote_table_name("`d.b`.t"), "`d.b`.`t`");
+        assert_eq!(quote_table_name("t; DROP TABLE x"), "`t; DROP TABLE x`");
+    }
+}

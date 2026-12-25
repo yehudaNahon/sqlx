@@ -49,6 +49,8 @@ pub mod migrate;
 
 #[cfg(feature = "macros")]
 pub const FOSS_DRIVERS: &[QueryDriver] = &[
+    #[cfg(feature = "clickhouse")]
+    QueryDriver::new::<sqlx_clickhouse::ClickHouse>(),
     #[cfg(feature = "mysql")]
     QueryDriver::new::<sqlx_mysql::MySql>(),
     #[cfg(feature = "postgres")]

@@ -2,6 +2,7 @@ use super::attributes::{
     check_strong_enum_attributes, check_struct_attributes, check_transparent_attributes,
     check_weak_enum_attributes, parse_container_attributes, TypeName,
 };
+use super::clickhouse;
 use proc_macro2::{Ident, TokenStream};
 use quote::{quote, quote_spanned};
 use syn::punctuated::Punctuated;
@@ -108,6 +109,10 @@ fn expand_derive_has_sql_type_transparent(
             ));
         }
 
+        if cfg!(feature = "clickhouse") {
+            tokens.extend(clickhouse::expand_has_array_type(input));
+        }
+
         return Ok(tokens);
     }
 
@@ -174,6 +179,10 @@ fn expand_derive_has_sql_type_weak_enum(
         ));
     }
 
+    if cfg!(feature = "clickhouse") {
+        ts.extend(clickhouse::expand_has_array_type(input));
+    }
+
     Ok(ts)
 }
 
@@ -236,6 +245,11 @@ fn expand_derive_has_sql_type_strong_enum(
         ));
     }
 
+    if cfg!(feature = "clickhouse") {
+        tts.extend(clickhouse::expand_strong_enum_type(input));
+        tts.extend(clickhouse::expand_has_array_type(input));
+    }
+
     Ok(tts)
 }
 
@@ -270,6 +284,11 @@ fn expand_derive_has_sql_type_struct(
                 }
             ));
         }
+    }
+
+    if cfg!(feature = "clickhouse") {
+        tts.extend(clickhouse::expand_struct_type(input, &attributes, fields)?);
+        tts.extend(clickhouse::expand_has_array_type(input));
     }
 
     Ok(tts)

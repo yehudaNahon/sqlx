@@ -2,7 +2,7 @@ use super::attributes::{
     check_strong_enum_attributes, check_struct_attributes, check_transparent_attributes,
     check_weak_enum_attributes, parse_child_attributes, parse_container_attributes,
 };
-use super::rename_all;
+use super::{clickhouse, rename_all};
 use proc_macro2::TokenStream;
 use quote::quote;
 use syn::punctuated::Punctuated;
@@ -257,6 +257,33 @@ fn expand_derive_decode_strong_enum(
         ));
     }
 
+    if cfg!(feature = "clickhouse") {
+        tts.extend(quote!(
+            #[automatically_derived]
+            impl<'r> ::sqlx::decode::Decode<'r, ::sqlx::clickhouse::ClickHouse> for #ident {
+                fn decode(
+                    value: ::sqlx::clickhouse::ClickHouseValueRef<'r>,
+                ) -> ::std::result::Result<
+                    Self,
+                    ::std::boxed::Box<
+                        dyn ::std::error::Error
+                            + 'static
+                            + ::std::marker::Send
+                            + ::std::marker::Sync,
+                    >,
+                > {
+                    let value = <::std::string::String as ::sqlx::decode::Decode<
+                        'r,
+                        ::sqlx::clickhouse::ClickHouse,
+                    >>::decode(value)?;
+                    let value = value.as_str();
+
+                    #values
+                }
+            }
+        ));
+    }
+
     Ok(tts)
 }
 
@@ -264,7 +291,7 @@ fn expand_derive_decode_struct(
     input: &DeriveInput,
     fields: &Punctuated<Field, Comma>,
 ) -> syn::Result<TokenStream> {
-    check_struct_attributes(input, fields)?;
+    let attributes = check_struct_attributes(input, fields)?;
 
     let mut tts = TokenStream::new();
 
@@ -324,6 +351,14 @@ fn expand_derive_decode_struct(
                 }
             }
         ));
+    }
+
+    if cfg!(feature = "clickhouse") {
+        tts.extend(clickhouse::expand_struct_decode(
+            input,
+            &attributes,
+            fields,
+        )?);
     }
 
     Ok(tts)

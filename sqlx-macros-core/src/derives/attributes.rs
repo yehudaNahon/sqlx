@@ -325,8 +325,11 @@ pub fn check_struct_attributes(
         input
     );
 
+    // Only ClickHouse finds the fields of a record by their names.
+    let allow_rename = cfg!(feature = "clickhouse");
+
     assert_attribute!(
-        attributes.rename_all.is_none(),
+        allow_rename || attributes.rename_all.is_none(),
         "unexpected #[sqlx(rename_all = ..)]",
         input
     );
@@ -337,7 +340,7 @@ pub fn check_struct_attributes(
         let attributes = parse_child_attributes(&field.attrs)?;
 
         assert_attribute!(
-            attributes.rename.is_none(),
+            allow_rename || attributes.rename.is_none(),
             "unexpected #[sqlx(rename = ..)]",
             field
         );

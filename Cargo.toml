@@ -10,6 +10,8 @@ members = [
     "sqlx-mysql",
     "sqlx-postgres",
     "sqlx-sqlite",
+    "sqlx-clickhouse",
+    "examples/clickhouse/todos",
     "examples/mysql/todos",
     "examples/postgres/axum-social-with-tests",
     "examples/postgres/chat",
@@ -47,7 +49,7 @@ rust-version = "1.94.0"
 name = "sqlx"
 readme = "README.md"
 documentation = "https://docs.rs/sqlx"
-description = "🧰 The Rust SQL Toolkit. An async, pure Rust SQL crate featuring compile-time checked queries without a DSL. Supports PostgreSQL, MySQL, and SQLite."
+description = "🧰 The Rust SQL Toolkit. An async, pure Rust SQL crate featuring compile-time checked queries without a DSL. Supports PostgreSQL, MySQL, SQLite, and ClickHouse."
 version.workspace = true
 license.workspace = true
 edition.workspace = true
@@ -64,14 +66,14 @@ rustdoc-args = ["--cfg", "docsrs"]
 default = ["any", "macros", "migrate", "json"]
 
 derive = ["sqlx-macros/derive"]
-macros = ["derive", "sqlx-macros/macros", "sqlx-core/offline", "sqlx-mysql?/offline", "sqlx-postgres?/offline", "sqlx-sqlite?/offline"]
-migrate = ["sqlx-core/migrate", "sqlx-macros?/migrate", "sqlx-mysql?/migrate", "sqlx-postgres?/migrate", "sqlx-sqlite?/migrate"]
+macros = ["derive", "sqlx-macros/macros", "sqlx-core/offline", "sqlx-mysql?/offline", "sqlx-postgres?/offline", "sqlx-sqlite?/offline", "sqlx-clickhouse?/offline"]
+migrate = ["sqlx-core/migrate", "sqlx-macros?/migrate", "sqlx-mysql?/migrate", "sqlx-postgres?/migrate", "sqlx-sqlite?/migrate", "sqlx-clickhouse?/migrate"]
 
 # Enable parsing of `sqlx.toml` for configuring macros and migrations.
 sqlx-toml = ["sqlx-core/sqlx-toml", "sqlx-macros?/sqlx-toml", "sqlx-sqlite?/sqlx-toml"]
 
 # intended mainly for CI and docs
-all-databases = ["mysql", "sqlite", "postgres", "any"]
+all-databases = ["mysql", "sqlite", "postgres", "clickhouse", "any"]
 _unstable-all-types = [
     "bigdecimal",
     "rust_decimal",
@@ -127,7 +129,7 @@ tls-rustls-webpki-roots = ["tls-rustls-base", "sqlx-core/_tls-rustls-webpki-root
 # Enable RusTLS without _any_ additional features.
 # A custom `rustls::ClientConfig`,  or a `CryptoProvider` and custom TLS certificate, must be set to use TLS.
 # Will be folded into `tls-rustls` in 0.10.
-tls-rustls-base = ["sqlx-core/_tls-rustls", "sqlx-macros?/_tls-rustls", "sqlx-mysql?/_tls-rustls", "sqlx-postgres?/_tls-rustls"]
+tls-rustls-base = ["sqlx-core/_tls-rustls", "sqlx-macros?/_tls-rustls", "sqlx-mysql?/_tls-rustls", "sqlx-postgres?/_tls-rustls", "sqlx-clickhouse?/_tls-rustls"]
 
 # Enable `aws-lc-rs` crypto provider without enabling any roots.
 # Will be folded into `tls-rustls-aws-lc-rs` in 0.10.
@@ -147,10 +149,11 @@ _rt-tokio = []
 _sqlite = []
 
 # database
-any = ["sqlx-core/any", "sqlx-mysql?/any", "sqlx-postgres?/any", "sqlx-sqlite?/any"]
+any = ["sqlx-core/any", "sqlx-mysql?/any", "sqlx-postgres?/any", "sqlx-sqlite?/any", "sqlx-clickhouse?/any"]
 postgres = ["sqlx-postgres", "sqlx-macros?/postgres"]
 mysql = ["sqlx-mysql", "sqlx-macros?/mysql"]
 mysql-rsa = ["mysql", "sqlx-mysql/rsa", "sqlx-macros?/mysql-rsa"]
+clickhouse = ["sqlx-clickhouse", "sqlx-macros?/clickhouse"]
 sqlite = ["sqlite-bundled", "sqlite-deserialize", "sqlite-load-extension", "sqlite-unlock-notify"]
 
 # SQLite base features
@@ -178,17 +181,17 @@ sqlite-preupdate-hook = ["sqlx-sqlite/preupdate-hook"]
 sqlite-unlock-notify = ["sqlx-sqlite/unlock-notify"]
 
 # types
-json = ["sqlx-core/json", "sqlx-macros?/json", "sqlx-mysql?/json", "sqlx-postgres?/json", "sqlx-sqlite?/json"]
+json = ["sqlx-core/json", "sqlx-macros?/json", "sqlx-mysql?/json", "sqlx-postgres?/json", "sqlx-sqlite?/json", "sqlx-clickhouse?/json"]
 
-bigdecimal = ["sqlx-core/bigdecimal", "sqlx-macros?/bigdecimal", "sqlx-mysql?/bigdecimal", "sqlx-postgres?/bigdecimal"]
+bigdecimal = ["sqlx-core/bigdecimal", "sqlx-macros?/bigdecimal", "sqlx-mysql?/bigdecimal", "sqlx-postgres?/bigdecimal", "sqlx-clickhouse?/bigdecimal"]
 bit-vec = ["sqlx-core/bit-vec", "sqlx-macros?/bit-vec", "sqlx-postgres?/bit-vec"]
-chrono = ["sqlx-core/chrono", "sqlx-macros?/chrono", "sqlx-mysql?/chrono", "sqlx-postgres?/chrono", "sqlx-sqlite?/chrono"]
+chrono = ["sqlx-core/chrono", "sqlx-macros?/chrono", "sqlx-mysql?/chrono", "sqlx-postgres?/chrono", "sqlx-sqlite?/chrono", "sqlx-clickhouse?/chrono"]
 ipnet = ["sqlx-core/ipnet", "sqlx-macros?/ipnet", "sqlx-postgres?/ipnet"]
 ipnetwork = ["sqlx-core/ipnetwork", "sqlx-macros?/ipnetwork", "sqlx-postgres?/ipnetwork"]
 mac_address = ["sqlx-core/mac_address", "sqlx-macros?/mac_address", "sqlx-postgres?/mac_address"]
-rust_decimal = ["sqlx-core/rust_decimal", "sqlx-macros?/rust_decimal", "sqlx-mysql?/rust_decimal", "sqlx-postgres?/rust_decimal"]
-time = ["sqlx-core/time", "sqlx-macros?/time", "sqlx-mysql?/time", "sqlx-postgres?/time", "sqlx-sqlite?/time"]
-uuid = ["sqlx-core/uuid", "sqlx-macros?/uuid", "sqlx-mysql?/uuid", "sqlx-postgres?/uuid", "sqlx-sqlite?/uuid"]
+rust_decimal = ["sqlx-core/rust_decimal", "sqlx-macros?/rust_decimal", "sqlx-mysql?/rust_decimal", "sqlx-postgres?/rust_decimal", "sqlx-clickhouse?/rust_decimal"]
+time = ["sqlx-core/time", "sqlx-macros?/time", "sqlx-mysql?/time", "sqlx-postgres?/time", "sqlx-sqlite?/time", "sqlx-clickhouse?/time"]
+uuid = ["sqlx-core/uuid", "sqlx-macros?/uuid", "sqlx-mysql?/uuid", "sqlx-postgres?/uuid", "sqlx-sqlite?/uuid", "sqlx-clickhouse?/uuid"]
 regexp = ["sqlx-sqlite?/regexp"]
 bstr = ["sqlx-core/bstr"]
 
@@ -199,6 +202,7 @@ sqlx-macros-core = { version = "=0.9.1", path = "sqlx-macros-core" }
 sqlx-macros = { version = "=0.9.1", path = "sqlx-macros" }
 
 # Driver crates
+sqlx-clickhouse = { version = "=0.9.1", path = "sqlx-clickhouse" }
 sqlx-mysql = { version = "=0.9.1", path = "sqlx-mysql", default-features = false }
 sqlx-postgres = { version = "=0.9.1", path = "sqlx-postgres" }
 sqlx-sqlite = { version = "=0.9.1", path = "sqlx-sqlite" }
@@ -267,6 +271,7 @@ features = ["logging", "std", "tls12"]
 sqlx-core = { workspace = true, features = ["migrate"] }
 sqlx-macros = { workspace = true, optional = true }
 
+sqlx-clickhouse = { workspace = true, optional = true }
 sqlx-mysql = { workspace = true, optional = true, default-features = false }
 sqlx-postgres = { workspace = true, optional = true }
 sqlx-sqlite = { workspace = true, optional = true }
@@ -465,6 +470,65 @@ required-features = ["mysql"]
 name = "mysql-any"
 path = "tests/mysql/any.rs"
 required-features = ["mysql", "any"]
+
+#
+# ClickHouse
+#
+
+[[test]]
+name = "clickhouse"
+path = "tests/clickhouse/clickhouse.rs"
+required-features = ["clickhouse"]
+
+[[test]]
+name = "clickhouse-types"
+path = "tests/clickhouse/types.rs"
+required-features = ["clickhouse"]
+
+[[test]]
+name = "clickhouse-describe"
+path = "tests/clickhouse/describe.rs"
+required-features = ["clickhouse"]
+
+[[test]]
+name = "clickhouse-derives"
+path = "tests/clickhouse/derives.rs"
+required-features = ["clickhouse", "derive"]
+
+[[test]]
+name = "clickhouse-macros"
+path = "tests/clickhouse/macros.rs"
+required-features = ["clickhouse", "macros"]
+
+[[test]]
+name = "clickhouse-error"
+path = "tests/clickhouse/error.rs"
+required-features = ["clickhouse"]
+
+[[test]]
+name = "clickhouse-bulk"
+path = "tests/clickhouse/bulk.rs"
+required-features = ["clickhouse"]
+
+[[test]]
+name = "clickhouse-transaction"
+path = "tests/clickhouse/transaction.rs"
+required-features = ["clickhouse"]
+
+[[test]]
+name = "clickhouse-test-attr"
+path = "tests/clickhouse/test-attr.rs"
+required-features = ["clickhouse", "macros", "migrate"]
+
+[[test]]
+name = "clickhouse-migrate"
+path = "tests/clickhouse/migrate.rs"
+required-features = ["clickhouse", "macros", "migrate"]
+
+[[test]]
+name = "clickhouse-any"
+path = "tests/clickhouse/any.rs"
+required-features = ["clickhouse", "any"]
 
 #
 # PostgreSQL

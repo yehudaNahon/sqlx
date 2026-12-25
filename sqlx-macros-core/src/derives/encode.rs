@@ -2,7 +2,7 @@ use super::attributes::{
     check_strong_enum_attributes, check_struct_attributes, check_transparent_attributes,
     check_weak_enum_attributes, parse_child_attributes, parse_container_attributes,
 };
-use super::rename_all;
+use super::{clickhouse, rename_all};
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
 use syn::punctuated::Punctuated;
@@ -267,6 +267,10 @@ fn expand_derive_encode_struct(
                 }
             }
         ));
+    }
+
+    if cfg!(feature = "clickhouse") {
+        tts.extend(clickhouse::expand_struct_encode(input, fields));
     }
 
     Ok(tts)

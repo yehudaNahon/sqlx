@@ -214,6 +214,13 @@ macro_rules! __test_prepared_type {
 }
 
 #[macro_export]
+macro_rules! ClickHouse_query_for_test_prepared_type {
+    () => {
+        "SELECT ifNull({0} = ?, {0} IS NULL), {0}, ?"
+    };
+}
+
+#[macro_export]
 macro_rules! MySql_query_for_test_prepared_type {
     () => {
         // MySQL 8.0.27 changed `<=>` to return an unsigned integer

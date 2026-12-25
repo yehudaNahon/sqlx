@@ -40,6 +40,7 @@ migrate = ["sqlx-macros-core/migrate"]
 sqlx-toml = ["sqlx-macros-core/sqlx-toml"]
 
 # database
+clickhouse = ["sqlx-macros-core/clickhouse"]
 mysql = ["sqlx-macros-core/mysql"]
 mysql-rsa = ["sqlx-macros-core/mysql-rsa"]
 postgres = ["sqlx-macros-core/postgres"]

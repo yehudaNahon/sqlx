@@ -17,7 +17,7 @@ _rt-async-std = ["async-std", "sqlx-core/_rt-async-std"]
 _rt-smol = ["smol", "sqlx-core/_rt-smol"]
 _rt-tokio = ["tokio", "sqlx-core/_rt-tokio"]
 
-_tls-rustls = ["sqlx-mysql?/_tls-rustls", "sqlx-postgres?/_tls-rustls"]
+_tls-rustls = ["sqlx-mysql?/_tls-rustls", "sqlx-postgres?/_tls-rustls", "sqlx-clickhouse?/_tls-rustls"]
 
 _sqlite = []
 
@@ -29,6 +29,7 @@ migrate = ["sqlx-core/migrate"]
 sqlx-toml = ["sqlx-core/sqlx-toml", "sqlx-sqlite?/sqlx-toml"]
 
 # database
+clickhouse = ["sqlx-clickhouse"]
 mysql = ["sqlx-mysql"]
 mysql-rsa = ["mysql", "sqlx-mysql/rsa"]
 postgres = ["sqlx-postgres"]
@@ -39,20 +40,21 @@ sqlite-unbundled = ["_sqlite", "sqlx-sqlite/unbundled"]
 sqlite-load-extension = ["sqlx-sqlite/load-extension"]
 
 # type integrations
-json = ["sqlx-core/json", "sqlx-mysql?/json", "sqlx-postgres?/json", "sqlx-sqlite?/json"]
+json = ["sqlx-core/json", "sqlx-mysql?/json", "sqlx-postgres?/json", "sqlx-sqlite?/json", "sqlx-clickhouse?/json"]
 
-bigdecimal = ["sqlx-core/bigdecimal", "sqlx-mysql?/bigdecimal", "sqlx-postgres?/bigdecimal"]
+bigdecimal = ["sqlx-core/bigdecimal", "sqlx-mysql?/bigdecimal", "sqlx-postgres?/bigdecimal", "sqlx-clickhouse?/bigdecimal"]
 bit-vec = ["sqlx-core/bit-vec", "sqlx-postgres?/bit-vec"]
-chrono = ["sqlx-core/chrono", "sqlx-mysql?/chrono", "sqlx-postgres?/chrono", "sqlx-sqlite?/chrono"]
+chrono = ["sqlx-core/chrono", "sqlx-mysql?/chrono", "sqlx-postgres?/chrono", "sqlx-sqlite?/chrono", "sqlx-clickhouse?/chrono"]
 ipnet = ["sqlx-core/ipnet", "sqlx-postgres?/ipnet"]
 ipnetwork = ["sqlx-core/ipnetwork", "sqlx-postgres?/ipnetwork"]
 mac_address = ["sqlx-core/mac_address", "sqlx-postgres?/mac_address"]
-rust_decimal = ["sqlx-core/rust_decimal", "sqlx-mysql?/rust_decimal", "sqlx-postgres?/rust_decimal"]
-time = ["sqlx-core/time", "sqlx-mysql?/time", "sqlx-postgres?/time", "sqlx-sqlite?/time"]
-uuid = ["sqlx-core/uuid", "sqlx-mysql?/uuid", "sqlx-postgres?/uuid", "sqlx-sqlite?/uuid"]
+rust_decimal = ["sqlx-core/rust_decimal", "sqlx-mysql?/rust_decimal", "sqlx-postgres?/rust_decimal", "sqlx-clickhouse?/rust_decimal"]
+time = ["sqlx-core/time", "sqlx-mysql?/time", "sqlx-postgres?/time", "sqlx-sqlite?/time", "sqlx-clickhouse?/time"]
+uuid = ["sqlx-core/uuid", "sqlx-mysql?/uuid", "sqlx-postgres?/uuid", "sqlx-sqlite?/uuid", "sqlx-clickhouse?/uuid"]
 
 [dependencies]
 sqlx-core = { workspace = true, features = ["offline"] }
+sqlx-clickhouse = { workspace = true, features = ["offline", "migrate"], optional = true }
 sqlx-mysql = { workspace = true, features = ["offline", "migrate"], optional = true, default-features = false }
 sqlx-postgres = { workspace = true, features = ["offline", "migrate"], optional = true }
 sqlx-sqlite = { workspace = true, features = ["offline", "migrate"], optional = true }

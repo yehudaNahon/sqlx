@@ -1,4 +1,5 @@
 mod attributes;
+mod clickhouse;
 mod decode;
 mod encode;
 mod row;
