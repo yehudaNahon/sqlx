@@ -1,9 +1,10 @@
 use std::error::Error as StdError;
-use std::fmt::{self, Debug, Display, Formatter};
+use std::fmt::{self, Display, Formatter};
 
 pub(crate) use sqlx_core::error::*;
 
 /// An error returned from the ClickHouse server.
+#[derive(Debug)]
 pub struct ClickHouseDatabaseError {
     code: i32,
     name: Option<String>,
@@ -61,16 +62,6 @@ impl ClickHouseDatabaseError {
     /// The name of the error code, such as `UNKNOWN_TABLE`.
     pub fn name(&self) -> Option<&str> {
         self.name.as_deref()
-    }
-}
-
-impl Debug for ClickHouseDatabaseError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ClickHouseDatabaseError")
-            .field("code", &self.code)
-            .field("name", &self.name)
-            .field("message", &self.message)
-            .finish()
     }
 }
 

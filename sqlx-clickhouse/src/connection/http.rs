@@ -9,9 +9,10 @@ use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use futures_util::StreamExt;
 use http_body_util::channel::{Channel, Sender};
-use http_body_util::{Either, Full};
-use hyper::body::{Body as _, Incoming};
+use http_body_util::{BodyDataStream, Either, Full};
+use hyper::body::Incoming;
 use hyper::client::conn::http1::{self, Connection, SendRequest};
 use hyper::client::conn::TrySendError;
 use hyper::header::{HeaderMap, HeaderValue};
@@ -40,7 +41,7 @@ enum Exchange {
     Idle,
     Sent(Pin<Box<dyn Future<Output = SendResult> + Send + Sync>>),
     Responded(Box<SendResult>),
-    Receiving(Incoming),
+    Receiving(BodyDataStream<Incoming>),
 }
 
 /// One HTTP connection, without a driver after it is closed. Its methods also drive the I/O.
@@ -139,7 +140,7 @@ impl HttpStream {
             Ok(response) => {
                 let (parts, body) = response.into_parts();
                 self.keep_alive = keep_alive(&parts.headers);
-                self.exchange = Exchange::Receiving(body);
+                self.exchange = Exchange::Receiving(BodyDataStream::new(body));
                 Ok(parts)
             }
             Err(mut error) => {
@@ -156,25 +157,15 @@ impl HttpStream {
         let Exchange::Receiving(body) = &mut self.exchange else {
             return Ok(None);
         };
-        let result = poll_fn(|cx| loop {
-            let frame = match Pin::new(&mut *body).poll_frame(cx) {
-                Poll::Ready(frame) => frame,
-                Poll::Pending => {
-                    poll_driver(&mut self.driver, cx);
-                    ready!(Pin::new(&mut *body).poll_frame(cx))
-                }
-            };
-            match frame.transpose() {
-                Ok(Some(frame)) => {
-                    if let Ok(data) = frame.into_data() {
-                        return Poll::Ready(Ok(Some(data)));
-                    }
-                }
-                Ok(None) => return Poll::Ready(Ok(None)),
-                Err(error) => return Poll::Ready(Err(error)),
+        let result = poll_fn(|cx| match body.poll_next_unpin(cx) {
+            Poll::Pending => {
+                poll_driver(&mut self.driver, cx);
+                body.poll_next_unpin(cx)
             }
+            data => data,
         })
-        .await;
+        .await
+        .transpose();
 
         match &result {
             Ok(Some(_)) => {}
