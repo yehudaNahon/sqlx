@@ -4,6 +4,7 @@ use sqlx::pool::PoolConnection;
 use sqlx::{ClickHousePool, Connection, Executor, Row, SqlSafeStr};
 use std::path::Path;
 use std::time::{Duration, Instant};
+use url::Url;
 
 #[sqlx::test(migrations = false)]
 async fn simple(mut conn: PoolConnection<ClickHouse>) -> anyhow::Result<()> {
@@ -220,9 +221,9 @@ async fn it_uses_a_different_table(mut conn: PoolConnection<ClickHouse>) -> anyh
 
 #[sqlx_macros::test]
 async fn it_creates_and_drops_databases() -> anyhow::Result<()> {
-    let url = dotenvy::var("DATABASE_URL")?;
-    let (server, _) = url.rsplit_once('/').unwrap();
-    let url = &format!("{server}/created%20{}", rand::random::<u64>());
+    let mut url = Url::parse(&dotenvy::var("DATABASE_URL")?)?;
+    url.set_path(&format!("created {}", rand::random::<u64>()));
+    let url = url.as_str();
 
     assert!(!ClickHouse::database_exists(url).await?);
     ClickHouse::create_database(url).await?;

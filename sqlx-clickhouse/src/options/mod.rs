@@ -37,7 +37,7 @@ const HTTPS_PORT: u16 = 8443;
 /// | `ssl-mode` | `disabled`; `verify_identity` for port 8443 | Determines if the connection uses TLS. See [`ClickHouseSslMode`]. |
 /// | `secure` | `None` | `true` is the same as `ssl-mode=verify_identity`, and `false` as `ssl-mode=disabled`. |
 /// | `ssl-ca` | `None` | Sets the name of a file containing a list of trusted SSL Certificate Authorities. |
-/// | `ssl-cert` | `None` | Sets the name of a file containing the SSL client certificate. |
+/// | `ssl-cert` | `None` | Sets the name of a file containing the SSL client certificate. Without a password, it is also the login. |
 /// | `ssl-key` | `None` | Sets the name of a file containing the SSL client key. |
 /// | `tls-sni-servername` | the host | Overrides the server name for SNI and certificate verification. |
 /// | `socket` | `None` | Path to a unix domain socket, which will be used instead of TCP if set. |
@@ -144,6 +144,11 @@ impl ClickHouseConnectOptions {
             Some(HTTPS_PORT) if self.socket.is_none() => ClickHouseSslMode::VerifyIdentity,
             _ => ClickHouseSslMode::Disabled,
         })
+    }
+
+    pub(crate) fn uses_certificate_login(&self) -> bool {
+        self.ssl.options().ssl_client_cert.is_some()
+            && self.effective_ssl_mode() != ClickHouseSslMode::Disabled
     }
 
     /// Sets the name of the host to connect to.
@@ -258,6 +263,9 @@ impl ClickHouseConnectOptions {
     }
 
     /// Sets the name of a file containing SSL client certificate.
+    ///
+    /// If there is no password, the driver also uses the certificate to log in. Then the user must
+    /// have the authentication type `ssl_certificate`.
     pub fn ssl_client_cert(mut self, cert: impl AsRef<Path>) -> Self {
         self.ssl.options_mut().ssl_client_cert =
             Some(CertificateInput::File(cert.as_ref().to_path_buf()));
@@ -266,7 +274,7 @@ impl ClickHouseConnectOptions {
 
     /// Sets the SSL client certificate as a PEM-encoded byte slice.
     ///
-    /// This should be an ASCII-encoded blob that starts with `-----BEGIN CERTIFICATE-----`.
+    /// See [`ssl_client_cert()`][Self::ssl_client_cert]. This should be an ASCII-encoded blob that starts with `-----BEGIN CERTIFICATE-----`.
     pub fn ssl_client_cert_from_pem(mut self, cert: impl AsRef<[u8]>) -> Self {
         self.ssl.options_mut().ssl_client_cert =
             Some(CertificateInput::Inline(cert.as_ref().to_vec()));

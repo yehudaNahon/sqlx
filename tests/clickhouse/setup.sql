@@ -27,3 +27,7 @@ GRANT SELECT ON sqlx.* TO no_password;
 
 CREATE USER read_only IDENTIFIED WITH plaintext_password BY 'password' SETTINGS readonly = 1;
 GRANT SELECT ON sqlx.* TO read_only;
+
+-- The common name of `certs/client.crt` is `postgres`.
+CREATE USER client_certificate IDENTIFIED WITH ssl_certificate CN 'postgres';
+GRANT SELECT ON sqlx.* TO client_certificate;

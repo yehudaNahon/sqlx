@@ -373,6 +373,8 @@ impl ConnectionInner {
                 headers.insert("x-clickhouse-user", value(&options.username)?);
                 if let Some(password) = &options.password {
                     headers.insert("x-clickhouse-key", secret(password)?);
+                } else if options.uses_certificate_login() {
+                    headers.insert("x-clickhouse-ssl-certificate-auth", value("on")?);
                 }
             }
         }

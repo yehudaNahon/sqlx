@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use futures_util::TryStreamExt;
 use sqlx::clickhouse::{
     ClickHouse, ClickHouseArguments, ClickHouseConnectOptions, ClickHousePool,
-    ClickHousePoolOptions, ClickHouseRow,
+    ClickHousePoolOptions, ClickHouseRow, ClickHouseSslMode,
 };
 use sqlx::{
     AssertSqlSafe, Column, ConnectOptions, Connection, Either, Executor, FromRow, QueryBuilder,
@@ -77,6 +77,7 @@ async fn it_explains_that_the_port_is_not_the_http_port() -> anyhow::Result<()> 
     });
 
     let error = options()
+        .ssl_mode(ClickHouseSslMode::Disabled)
         .host("127.0.0.1")
         .port(port)
         .connect()
@@ -129,6 +130,41 @@ struct Numbered {
     #[sqlx(rename = "number")]
     id: u64,
     label: Option<String>,
+}
+
+/// This test needs a `DATABASE_URL` with TLS and the certificates of `tests/certs`.
+#[sqlx_macros::test]
+async fn it_connects_with_tls() -> anyhow::Result<()> {
+    if options().get_ssl_mode() == ClickHouseSslMode::Disabled {
+        return Ok(());
+    }
+
+    let verify_identity = options()
+        .ssl_mode(ClickHouseSslMode::VerifyIdentity)
+        .ssl_ca("tests/certs/ca.crt");
+    let error = verify_identity.connect().await.unwrap_err();
+    assert!(
+        matches!(error, sqlx::Error::Tls(_) | sqlx::Error::Io(_)),
+        "{error:?}"
+    );
+    let verify_identity = verify_identity.tls_sni_servername("sqlx.test");
+    verify_identity.connect().await?.close().await?;
+
+    let mut conn = ClickHouseConnectOptions::new()
+        .host(options().get_host())
+        .port(options().get_port())
+        .ssl_mode(ClickHouseSslMode::VerifyCa)
+        .ssl_ca("tests/certs/ca.crt")
+        .ssl_client_cert("tests/certs/client.crt")
+        .ssl_client_key("tests/certs/keys/client.key")
+        .username("client_certificate")
+        .connect()
+        .await?;
+    let user: String = sqlx::query_scalar("SELECT currentUser()")
+        .fetch_one(&mut conn)
+        .await?;
+    assert_eq!(user, "client_certificate");
+    Ok(())
 }
 
 #[sqlx_macros::test]
@@ -428,8 +464,8 @@ async fn it_does_not_change_the_result_of_fetch_one() -> anyhow::Result<()> {
         ("SELECT number FROM numbers(10) ORDER BY number DESC", 9),
         ("SELECT number FROM numbers(10) LIMIT 5 OFFSET 3", 3),
         (
-            "SELECT number FROM numbers(3) UNION ALL SELECT 7 LIMIT 1",
-            0,
+            "SELECT count() FROM numbers(3) UNION ALL SELECT 3 LIMIT 1",
+            3,
         ),
         (
             "SELECT number FROM numbers(10) WHERE number IN (SELECT number FROM numbers(4, 5)) \
@@ -656,6 +692,43 @@ fn start_proxy(target: String, keep_alive: Duration) -> std::io::Result<(u16, Ar
         }
     });
     Ok((port, connections))
+}
+
+#[sqlx_macros::test]
+async fn it_calls_the_pool_callbacks() -> anyhow::Result<()> {
+    const COUNT: &str = "SELECT countIf(event = 'acquire'), countIf(event = 'release') FROM events";
+
+    let pool = ClickHousePoolOptions::new()
+        .max_connections(1)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                conn.execute("CREATE TEMPORARY TABLE events (event String)")
+                    .await?;
+                Ok(())
+            })
+        })
+        .before_acquire(|conn, _| {
+            Box::pin(async move {
+                conn.execute("INSERT INTO events VALUES ('acquire')")
+                    .await?;
+                let (acquired, _): (u64, u64) = sqlx::query_as(COUNT).fetch_one(conn).await?;
+                Ok(acquired < 3)
+            })
+        })
+        .after_release(|conn, _| {
+            Box::pin(async move {
+                conn.execute("INSERT INTO events VALUES ('release')")
+                    .await?;
+                Ok(true)
+            })
+        })
+        .connect_lazy_with(options());
+
+    for expected in [(0, 0), (1, 1), (2, 2), (0, 0), (1, 1)] {
+        let counts: (u64, u64) = sqlx::query_as(COUNT).fetch_one(&pool).await?;
+        assert_eq!(counts, expected);
+    }
+    Ok(())
 }
 
 #[sqlx_macros::test]

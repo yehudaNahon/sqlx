@@ -86,6 +86,11 @@ async fn test_pool_callbacks() -> anyhow::Result<()> {
 
     let conn_options: AnyConnectOptions = std::env::var("DATABASE_URL")?.parse()?;
 
+    // ClickHouse cannot `UPDATE` a temporary table; `tests/clickhouse` has its own version.
+    if conn_options.database_url.scheme() == "clickhouse" {
+        return Ok(());
+    }
+
     let current_id = AtomicI32::new(0);
 
     let pool = AnyPoolOptions::new()
